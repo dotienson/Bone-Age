@@ -712,17 +712,16 @@ const parseTxgAiReport = (raw: string): ParsedTxgAiData | null => {
   const formattedCaText = caText
     ? (/tuổi/i.test(caText) ? caText : `${caText} tuổi`)
     : null;
-  const subjectParts: string[] = [];
-  if (genderLabel) {
-    subjectParts.push(formattedCaText ? genderLabel : `(${genderLabel})`);
-  }
-  if (formattedCaText) subjectParts.push(formattedCaText);
-  const subject = subjectParts.length > 0 ? `của trẻ ${subjectParts.join(' ')}` : '';
+  const parenParts: string[] = [];
+  if (formattedCaText) parenParts.push(`hiện ${formattedCaText}`);
+  if (genderLabel) parenParts.push(genderLabel);
+  const parenText = parenParts.length > 0 ? `(${parenParts.join(', ')})` : '';
+  const subject = parenText ? `của trẻ ${parenText}` : '';
 
   if (baText) {
     body = `Tuổi xương hiện tại${subject ? ` ${subject}` : ''} là ${baText}`;
-  } else if (subject) {
-    body = `Trẻ ${subjectParts.join(' ')}`;
+  } else if (parenText) {
+    body = `Trẻ ${parenText}`;
   }
 
   if (ciText) {
