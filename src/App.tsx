@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { ChevronLeft, ChevronRight, Copy, Check, CheckCheck, Info, Languages, User, FileText, Search, Lock, Camera, Upload, Eye, EyeOff, X, RotateCcw, LogOut, ChevronDown, Download, FileType, Dog, BookOpen, Contrast, Columns, FlipHorizontal, FlipVertical } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Copy, Check, CheckCheck, Info, Languages, User, FileText, Search, Lock, Camera, Upload, Eye, EyeOff, X, RotateCcw, LogOut, ChevronDown, Download, FileType, Dog, BookOpen, Contrast, Columns, FlipHorizontal, FlipVertical, Save, Loader2, Trash2 } from 'lucide-react';
 import { Document as DocxDocument, Packer, Paragraph, TextRun, AlignmentType, SectionType, BorderStyle, PageBorderDisplay, PageBorderOffsetFrom, Table, TableRow, TableCell, WidthType, VerticalAlign, UnderlineType, ImageRun } from 'docx';
 import { saveAs } from 'file-saver';
 import { jsPDF } from 'jspdf';
@@ -628,6 +628,7 @@ const buildExportFileName = (ext: string, examDateStr?: string) => {
 interface ParsedTxgAiData {
   genderLabel: 'nam' | 'nữ' | null;
   baText: string | null;
+  baTotalMonths: number | null;
   caText: string | null;
   ciText: string | null;
   zScoreText: string | null;
@@ -635,6 +636,14 @@ interface ParsedTxgAiData {
   bodyText: string;
   plainLine: string;
 }
+
+const normalizeSearchText = (str: string) =>
+  str
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .trim();
 
 const escapeHtml = (str: string) =>
   str
@@ -669,6 +678,24 @@ const parseTxgAiReport = (raw: string): ParsedTxgAiData | null => {
 
   const baLineMatch = raw.match(/tuổi\s*xương(?:\s*\(\s*BA\s*\))?\s*[:\-]\s*([^\n\r]+)/i);
   const baText = baLineMatch ? extractYearsMonthsText(baLineMatch[1]) : null;
+  let baTotalMonths: number | null = null;
+  if (baLineMatch) {
+    const baRaw = baLineMatch[1];
+    const parenMonthsMatch = baRaw.match(/\(\s*(\d+(?:[.,]\d+)?)\s*tháng\s*\)/i);
+    if (parenMonthsMatch) {
+      baTotalMonths = parseFloat(parenMonthsMatch[1].replace(',', '.'));
+    } else if (baText) {
+      const ymM = baText.match(/(\d+(?:[.,]\d+)?)\s*(?:năm|tuổi)(?:\s+(\d+(?:[.,]\d+)?)\s*tháng)?/i);
+      if (ymM) {
+        const y = parseFloat(ymM[1].replace(',', '.'));
+        const m = ymM[2] !== undefined ? parseFloat(ymM[2].replace(',', '.')) : 0;
+        baTotalMonths = y * 12 + m;
+      } else {
+        const mOnly = baText.match(/(\d+(?:[.,]\d+)?)\s*tháng/i);
+        if (mOnly) baTotalMonths = parseFloat(mOnly[1].replace(',', '.'));
+      }
+    }
+  }
 
   const caLineMatch = raw.match(/tuổi\s*thực(?:\s*\(\s*CA\s*\))?\s*[:\-]\s*([^\n\r]+)/i);
   const caText = caLineMatch ? extractYearsMonthsText(caLineMatch[1]) : null;
@@ -737,11 +764,12 @@ const parseTxgAiReport = (raw: string): ParsedTxgAiData | null => {
   }
 
   const bodyText = `${body}.`;
-  const plainLine = `- Kết quả tham khảo từ TxgAI® zCore (ConvNeXtV2): ${bodyText}`;
+  const plainLine = `- Kết quả phân tích độc lập của TxgAI® zCore (ConvNeXtV2) (tham khảo): ${bodyText}`;
 
   return {
     genderLabel,
     baText,
+    baTotalMonths,
     caText,
     ciText,
     zScoreText,
@@ -842,8 +870,33 @@ export default function App() {
   const [isHideAppendix, setIsHideAppendix] = useState<boolean>(initialDraft.isHideAppendix ?? false);
   const [isSigned, setIsSigned] = useState<boolean>(initialDraft.isSigned ?? false);
   const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
+  const [isExportingWord, setIsExportingWord] = useState<boolean>(false);
   const [morphologyEnabled, setMorphologyEnabled] = useState<boolean>(initialDraft.morphologyEnabled ?? false);
   const [morphologyStates, setMorphologyStates] = useState<Record<string, boolean>>(initialDraft.morphologyStates ?? {});
+  const [toast, setToast] = useState<{ message: string; tone: 'success' | 'error' | 'info' } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const [savedFeedback, setSavedFeedback] = useState<boolean>(false);
+  const [shortCopied, setShortCopied] = useState<boolean>(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [recordSearchQuery, setRecordSearchQuery] = useState<string>('');
+
+  const showToast = (message: string, tone: 'success' | 'error' | 'info' = 'success') => {
+    setToast({ message, tone });
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 2400);
+  };
+
+  const scrollToSection = (id: string) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
   
   const [isHeaderVisible, setIsHeaderVisible] = useState(true);
   const lastScrollY = useRef(0);
@@ -868,7 +921,7 @@ export default function App() {
     localStorage.setItem(key, JSON.stringify(patientRecords));
   }, [patientRecords, isExpertMode]);
 
-  const handleSavePatient = () => {
+  const handleSavePatient = (silent = false) => {
     const record: PatientRecord = {
       id: Date.now().toString(),
       patientName,
@@ -883,11 +936,29 @@ export default function App() {
       createdAt: Date.now()
     };
     setPatientRecords(prev => [record, ...prev]);
+    if (!silent) {
+      setSavedFeedback(true);
+      window.setTimeout(() => setSavedFeedback(false), 1800);
+      showToast('Đã lưu ca bệnh vào danh sách', 'success');
+    }
   };
 
   const handleDeleteRecord = (id: string) => {
     setPatientRecords(prev => prev.filter(r => r.id !== id));
+    setConfirmDeleteId(null);
+    showToast('Đã xoá ca khỏi danh sách', 'info');
   };
+
+  const filteredPatientRecords = useMemo(() => {
+    const q = normalizeSearchText(recordSearchQuery);
+    if (!q) return patientRecords;
+    return patientRecords.filter(r => {
+      const haystack = normalizeSearchText(
+        `${r.patientName || ''} ${r.patientId || ''} ${r.examDate || ''} ${r.clinicalReason || ''} ${r.boneAge1 || ''} ${r.boneAge2 || ''}`
+      );
+      return haystack.includes(q);
+    });
+  }, [patientRecords, recordSearchQuery]);
 
   const handleExportRecords = () => {
     const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(patientRecords, null, 2));
@@ -898,6 +969,7 @@ export default function App() {
     document.body.appendChild(downloadAnchorNode);
     downloadAnchorNode.click();
     downloadAnchorNode.remove();
+    showToast(`Đã sao lưu ${patientRecords.length} ca bệnh`, 'success');
   };
 
   const handleImportRecords = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -913,11 +985,12 @@ export default function App() {
             const unique = Array.from(new Map(combined.map(item => [item.id, item])).values());
             return unique.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
           });
+          showToast(`Đã khôi phục ${imported.length} ca từ file sao lưu`, 'success');
         } else {
-          alert('Sai định dạng file backup.');
+          showToast('Sai định dạng file backup.', 'error');
         }
       } catch (err) {
-        alert('Lỗi khi đọc file backup.');
+        showToast('Lỗi khi đọc file backup.', 'error');
       }
     };
     reader.readAsText(file);
@@ -958,33 +1031,7 @@ export default function App() {
     if (atlas2Ref.current) observer.observe(atlas2Ref.current);
     
     return () => observer.disconnect();
-  }, [isExpertMode]);
-
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowLeft') {
-        if (activeAtlasView === 1 && pageNumber > 1) {
-          e.preventDefault();
-          setPageNumber(p => p - 1);
-        } else if (activeAtlasView === 2 && dbacPageNumber > 1) {
-          e.preventDefault();
-          setDbacPageNumber(p => p - 1);
-          setDbacIndex(prev => Math.max(0, prev - 1));
-        }
-      } else if (e.key === 'ArrowRight') {
-        if (activeAtlasView === 1 && numPages && pageNumber < numPages) {
-          e.preventDefault();
-          setPageNumber(p => p + 1);
-        } else if (activeAtlasView === 2 && dbacNumPages && dbacPageNumber < dbacNumPages) {
-          e.preventDefault();
-          setDbacPageNumber(p => p + 1);
-          setDbacIndex(prev => Math.min(currentDbacData.length - 1, prev + 1));
-        }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeAtlasView, pageNumber, numPages, dbacPageNumber, dbacNumPages, gender]);
+  }, [isExpertMode, isPatientConfirmed]);
 
   useEffect(() => {
     localStorage.removeItem('boneAgeAuth');
@@ -1080,6 +1127,80 @@ export default function App() {
   const [xrayQuality, setXrayQuality] = useState<string>(initialDraft.xrayQuality ?? 'Đạt');
 
   const [pendingAdminChange, setPendingAdminChange] = useState<{updater: Function, newValue: any} | null>(null);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (!isAuthenticated) return;
+      if (showConfirmPopup || showExportConfirm || pendingAdminChange || Boolean(unprocessedXrayImage)) return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        if (isExpertMode) {
+          e.preventDefault();
+          handleSavePatient();
+        }
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+          return;
+        }
+      }
+
+      if (!isPatientConfirmed) return;
+
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        const dir = e.key === 'ArrowRight' ? 1 : -1;
+        if (activeAtlasView === 2 && isExpertMode && isGaskinVisible) {
+          e.preventDefault();
+          setDbacPageNumber(prev => {
+            const maxP = dbacNumPages || currentDbacData.length || 1;
+            const next = Math.min(maxP, Math.max(1, prev + dir));
+            if (next > 0 && next <= currentDbacData.length) {
+              setDbacIndex(next - 1);
+            }
+            return next;
+          });
+        } else if (isGpVisible) {
+          e.preventDefault();
+          setPageNumber(prev => {
+            const maxP = numPages || 1;
+            return Math.min(maxP, Math.max(1, prev + dir));
+          });
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    isAuthenticated,
+    isExpertMode,
+    isPatientConfirmed,
+    activeAtlasView,
+    isGpVisible,
+    isGaskinVisible,
+    numPages,
+    dbacNumPages,
+    currentDbacData.length,
+    showConfirmPopup,
+    showExportConfirm,
+    pendingAdminChange,
+    unprocessedXrayImage,
+    patientName,
+    patientId,
+    realAgeYears,
+    realAgeMonths,
+    gender,
+    clinicalReason,
+    examDate,
+    expertBoneAgeYears,
+    expertBoneAgeMonths,
+    dbacBoneAgeYears,
+    dbacBoneAgeMonths,
+  ]);
 
   const confirmAdminChange = () => {
     if (pendingAdminChange) {
@@ -1677,9 +1798,10 @@ export default function App() {
   };
 
   const handleExportWord = async () => {
-    if (!isExpertMode) return;
-    
-    handleSavePatient();
+    if (!isExpertMode || isExportingWord) return;
+    setIsExportingWord(true);
+    handleSavePatient(true);
+    try {
     
     // Parse findings
     const dbacPopulated = dbacBoneAgeYears !== '';
@@ -2007,11 +2129,11 @@ export default function App() {
             new Paragraph({
               alignment: AlignmentType.JUSTIFIED,
               children: [
-                new TextRun({ text: "- Kết quả ", size: 21, font: wordFont }),
-                new TextRun({ text: "tham khảo", size: 21, font: wordFont, italics: true }),
-                new TextRun({ text: " từ ", size: 21, font: wordFont }),
+                new TextRun({ text: "- Kết quả phân tích độc lập của ", size: 21, font: wordFont }),
                 new TextRun({ text: "TxgAI® zCore", size: 21, font: wordFont, bold: true }),
-                new TextRun({ text: ` (ConvNeXtV2): ${parsedTxgAi.bodyText}`, size: 21, font: wordFont })
+                new TextRun({ text: " (ConvNeXtV2) (", size: 21, font: wordFont }),
+                new TextRun({ text: "tham khảo", size: 21, font: wordFont, italics: true }),
+                new TextRun({ text: `): ${parsedTxgAi.bodyText}`, size: 21, font: wordFont })
               ],
               spacing: { after: 50 }
             })
@@ -2206,15 +2328,21 @@ export default function App() {
       }]
     });
 
-    Packer.toBlob(doc).then(blob => {
-      saveAs(blob, buildExportFileName('docx', examDate));
-    });
+    const blob = await Packer.toBlob(doc);
+    saveAs(blob, buildExportFileName('docx', examDate));
+    showToast('Đã xuất phiếu kết quả Word (.docx)', 'success');
+    } catch (err) {
+      console.error('Failed to export Word:', err);
+      showToast('Xuất Word thất bại, vui lòng thử lại.', 'error');
+    } finally {
+      setIsExportingWord(false);
+    }
   };
 
   const handleExportPdf = async () => {
     if (!isExpertMode || isExportingPdf) return;
     setIsExportingPdf(true);
-    handleSavePatient();
+    handleSavePatient(true);
     
     try {
       // Parse findings
@@ -2572,6 +2700,9 @@ export default function App() {
             }
             .pdf-brand-mark {
               margin-left: auto;
+              display: inline-flex;
+              align-items: flex-end;
+              gap: 16px;
               text-align: left;
               user-select: none;
               padding-bottom: 0.5mm;
@@ -2587,7 +2718,8 @@ export default function App() {
               gap: 6px;
               line-height: 1.18;
             }
-            .pdf-brand-main {
+            .pdf-brand-main,
+            .pdf-brand-ai-main {
               display: inline-block;
               font-size: 28px;
               font-weight: 800;
@@ -2595,6 +2727,9 @@ export default function App() {
               color: #059669;
               line-height: 1.18;
               white-space: nowrap;
+            }
+            .pdf-brand-ai-accent {
+              color: #0172E3;
             }
             .pdf-brand-by {
               display: inline-block;
@@ -2611,7 +2746,8 @@ export default function App() {
               font-weight: 700;
               color: #3f3f46;
             }
-            .pdf-brand-sub {
+            .pdf-brand-sub,
+            .pdf-brand-ai-sub {
               display: inline-block;
               font-size: 12.6px;
               font-weight: 400;
@@ -2721,7 +2857,7 @@ export default function App() {
               ` : ''}
 
               ${parsedTxgAi ? `
-              <div class="mb-1">- Kết quả <em>tham khảo</em> từ <strong>TxgAI® zCore</strong> (ConvNeXtV2): ${escapeHtml(parsedTxgAi.bodyText)}</div>
+              <div class="mb-1">- Kết quả phân tích độc lập của <strong>TxgAI® zCore</strong> (ConvNeXtV2) (<em>tham khảo</em>): ${escapeHtml(parsedTxgAi.bodyText)}</div>
               ` : ''}
 
               ${(() => {
@@ -2761,6 +2897,12 @@ export default function App() {
                       <span class="pdf-brand-main">TxgCalc<sup style="font-size: 0.36em; font-weight: 600; vertical-align: super; margin-left: 1px;">®</sup></span>
                       <span class="pdf-brand-sub">Txg = Tuổi Xương</span>
                     </div>
+                    ${parsedTxgAi ? `
+                      <div class="pdf-brand-grid">
+                        <span class="pdf-brand-ai-main">Txg<span class="pdf-brand-ai-accent">AI<sup style="font-size: 0.36em; font-weight: 600; vertical-align: super; margin-left: 1px;">®</sup></span></span>
+                        <span class="pdf-brand-ai-sub">by <span style="color: #0172E3; font-weight: 800; font-style: italic;">z</span><span style="color: #27272a; font-weight: 700;">Core</span></span>
+                      </div>
+                    ` : ''}
                   </div>
                 </div>
               </div>
@@ -2867,20 +3009,30 @@ export default function App() {
           const page1 = sheets[0];
           const mainEl = page1.querySelector('.pdf-brand-main') as HTMLElement | null;
           const subEl = page1.querySelector('.pdf-brand-sub') as HTMLElement | null;
+          const aiMainEl = page1.querySelector('.pdf-brand-ai-main') as HTMLElement | null;
+          const aiSubEl = page1.querySelector('.pdf-brand-ai-sub') as HTMLElement | null;
 
           const fitPdfBrandSizes = (mainFontSize: number) => {
             if (!mainEl || !subEl) return;
+            const subMarginTop = `${Math.max(4, Math.round(mainFontSize * 0.16))}px`;
             mainEl.style.fontSize = `${mainFontSize}px`;
-            subEl.style.marginTop = `${Math.max(4, Math.round(mainFontSize * 0.16))}px`;
+            subEl.style.marginTop = subMarginTop;
 
             const initialSubSize = mainFontSize * 0.50;
             subEl.style.fontSize = `${initialSubSize}px`;
 
+            let finalSubSize = initialSubSize;
             const mainWidth = mainEl.getBoundingClientRect().width;
             const subWidth = subEl.getBoundingClientRect().width;
             if (mainWidth > 0 && subWidth > 0) {
-              const matchedSubSize = initialSubSize * (mainWidth / subWidth);
-              subEl.style.fontSize = `${matchedSubSize.toFixed(2)}px`;
+              finalSubSize = initialSubSize * (mainWidth / subWidth);
+              subEl.style.fontSize = `${finalSubSize.toFixed(2)}px`;
+            }
+
+            if (aiMainEl && aiSubEl) {
+              aiMainEl.style.fontSize = `${mainFontSize}px`;
+              aiSubEl.style.marginTop = subMarginTop;
+              aiSubEl.style.fontSize = `${finalSubSize.toFixed(2)}px`;
             }
           };
 
@@ -2889,17 +3041,19 @@ export default function App() {
             const h1 = page1.scrollHeight;
             const sparePx = Math.max(0, 1105 - h1);
 
-            let mainFontSize = 21;
+            let mainFontSize = aiMainEl ? 19 : 21;
             if (!isCompact) {
               const tRatio = Math.min(1, Math.max(0, (sparePx - 20) / 240));
-              mainFontSize = Math.round(23 + tRatio * 14); // 23px (dense) -> 37px (spacious)
+              mainFontSize = aiMainEl
+                ? Math.round(20 + tRatio * 9) // 20px -> 29px when both logos shown side-by-side
+                : Math.round(23 + tRatio * 14); // 23px (dense) -> 37px (spacious)
             }
 
             fitPdfBrandSizes(mainFontSize);
 
             // Re-check if scaling pushed page1 over 1105px when unsigned
             if (!isCompact && page1.scrollHeight > 1105) {
-              fitPdfBrandSizes(22);
+              fitPdfBrandSizes(aiMainEl ? 19 : 22);
             }
           }
         }
@@ -2943,11 +3097,13 @@ export default function App() {
 
         const pdfBlob = pdf.output('blob');
         saveAs(pdfBlob, buildExportFileName('pdf', examDate));
+        showToast('Đã xuất phiếu kết quả PDF', 'success');
       } finally {
         document.body.removeChild(iframe);
       }
     } catch (err) {
       console.error('Failed to export PDF:', err);
+      showToast('Xuất PDF thất bại, vui lòng thử lại.', 'error');
     } finally {
       setIsExportingPdf(false);
     }
@@ -3450,7 +3606,7 @@ export default function App() {
 
         {parsedTxgAi && (
           <p className="whitespace-pre-wrap mt-2 text-justify">
-            - Kết quả <em className="italic">tham khảo</em> từ <strong className="font-bold">TxgAI® zCore</strong> (ConvNeXtV2): {parsedTxgAi.bodyText}
+            - Kết quả phân tích độc lập của <strong className="font-bold">TxgAI® zCore</strong> (ConvNeXtV2) (<em className="italic">tham khảo</em>): {parsedTxgAi.bodyText}
           </p>
         )}
 
@@ -3784,21 +3940,21 @@ export default function App() {
     <div className="min-h-screen bg-slate-900 text-slate-100 font-sans selection:bg-teal-500/30">
 
       {/* Header */}
-      <header className="border-b border-slate-200 bg-white/95 backdrop-blur-sm sticky top-0 z-50">
+      <header className="border-b border-slate-800 bg-slate-950/95 backdrop-blur-sm sticky top-0 z-50">
         <div className="max-w-7xl mx-auto px-4 py-2 flex items-center justify-between w-full relative">
           <div className="flex items-center gap-3">
             <h1 ref={syncBrandWordmarkNode} className="inline-flex flex-col items-start">
               <div className="inline-flex items-center gap-2 leading-[1.15]">
-                <span data-brand-main className="inline-block text-[23px] sm:text-[26px] font-extrabold tracking-tight text-teal-700 leading-[1.15]">
+                <span data-brand-main className="inline-block text-[23px] sm:text-[26px] font-extrabold tracking-tight text-teal-400 leading-[1.15]">
                   TxgCalc<sup className="text-[0.36em] font-semibold align-super ml-[1px]">®</sup>
                 </span>
                 {isAuthenticated && (
-                  <span className="hidden sm:inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold tracking-wider bg-slate-100 text-slate-600 border border-slate-200">
+                  <span className="hidden sm:inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold tracking-wider bg-slate-800 text-slate-300 border border-slate-700">
                     {isExpertMode ? 'PRO' : 'LITE'}
                   </span>
                 )}
               </div>
-              <span data-brand-sub className="inline-block text-[11.5px] sm:text-[13px] font-normal tracking-tight text-slate-500 leading-tight whitespace-nowrap mt-0.5">
+              <span data-brand-sub className="inline-block text-[11.5px] sm:text-[13px] font-normal tracking-tight text-slate-400 leading-tight whitespace-nowrap mt-0.5">
                 Txg = Tuổi Xương
               </span>
             </h1>
@@ -3808,51 +3964,60 @@ export default function App() {
             target="_blank"
             rel="noopener noreferrer"
             title="Truy cập zCore.io.vn"
-            className="hidden sm:inline-flex absolute left-1/2 -translate-x-1/2 items-center hover:opacity-80 transition-opacity"
+            className="hidden sm:inline-flex absolute left-1/2 -translate-x-1/2 items-center hover:opacity-85 transition-opacity"
           >
-            <ZCoreWordmark className="text-[26px]" />
+            <ZCoreWordmark dark className="text-[26px]" />
           </a>
-          <div className="flex gap-1.5">
+          <div className="flex items-center gap-1.5">
             {isAuthenticated && (
               <>
                 {isExpertMode && (
                   <>
                     <button 
-                      onClick={handleSavePatient}
-                      title="Lưu Case"
-                      className="p-2 rounded-lg border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors flex items-center justify-center"
+                      onClick={() => handleSavePatient()}
+                      title="Lưu Case (Ctrl+S)"
+                      className={`px-2 sm:px-2.5 py-2 rounded-lg border transition-colors flex items-center justify-center gap-1.5 text-xs font-semibold ${
+                        savedFeedback
+                          ? 'border-teal-700 bg-teal-950/80 text-teal-300'
+                          : 'border-slate-700/80 bg-slate-800/90 text-slate-200 hover:bg-slate-700 hover:text-white'
+                      }`}
                     >
-                      <Copy size={17} />
+                      {savedFeedback ? <Check size={16} /> : <Save size={16} />}
+                      <span className="hidden lg:inline">{savedFeedback ? 'Đã lưu' : 'Lưu'}</span>
                     </button>
                     <button 
-                      onClick={handleExportWord}
-                      title="Xuất Word"
-                      className="p-2 rounded-lg border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors flex items-center justify-center"
+                      onClick={() => promptExportConfirm('docx')}
+                      disabled={isExportingWord}
+                      title="Xuất Word (.docx)"
+                      className="px-2 sm:px-2.5 py-2 rounded-lg border border-slate-700/80 bg-slate-800/90 text-slate-200 hover:bg-slate-700 hover:text-white disabled:opacity-50 transition-colors flex items-center justify-center gap-1.5 text-xs font-semibold"
                     >
-                      <FileType size={17} />
+                      {isExportingWord ? <Loader2 size={16} className="animate-spin text-teal-400" /> : <FileType size={16} />}
+                      <span className="hidden lg:inline">Word</span>
                     </button>
                     <button 
-                      onClick={handleExportPdf}
-                      title="In / Xuất PDF"
-                      className="p-2 rounded-lg border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors flex items-center justify-center"
+                      onClick={() => promptExportConfirm('pdf')}
+                      disabled={isExportingPdf}
+                      title="Xuất PDF"
+                      className="px-2 sm:px-2.5 py-2 rounded-lg border border-teal-600/80 bg-teal-700/90 text-white hover:bg-teal-600 disabled:opacity-50 transition-colors flex items-center justify-center gap-1.5 text-xs font-semibold"
                     >
-                      <FileText size={17} />
+                      {isExportingPdf ? <Loader2 size={16} className="animate-spin" /> : <FileText size={16} />}
+                      <span className="hidden lg:inline">PDF</span>
                     </button>
                   </>
                 )}
                 <button 
                   onClick={() => promptExportConfirm('reset')}
-                  title="Tạo mới"
-                  className="p-2 rounded-lg border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors flex items-center justify-center"
+                  title="Tạo mới / Reset ca"
+                  className="p-2 rounded-lg border border-slate-700/80 bg-slate-800/90 text-slate-300 hover:bg-slate-700 hover:text-white transition-colors flex items-center justify-center"
                 >
-                  <RotateCcw size={17} />
+                  <RotateCcw size={16} />
                 </button>
                 <button 
                   onClick={handleLogout}
                   title="Đăng xuất"
-                  className="p-2 rounded-lg border border-slate-200 bg-slate-50 text-slate-500 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 transition-colors flex items-center justify-center"
+                  className="p-2 rounded-lg border border-slate-700/80 bg-slate-800/90 text-slate-400 hover:bg-rose-950/70 hover:text-rose-300 hover:border-rose-800/70 transition-colors flex items-center justify-center"
                 >
-                  <LogOut size={17} />
+                  <LogOut size={16} />
                 </button>
               </>
             )}
@@ -3861,9 +4026,130 @@ export default function App() {
         
       </header>
 
+      {/* Sticky Clinical Summary & Quick-Jump Navigator */}
+      {isAuthenticated && isPatientConfirmed && (
+        <nav
+          aria-label="Điều hướng nhanh các bước đọc phim"
+          className="sticky top-[55px] sm:top-[61px] z-40 bg-slate-900/95 backdrop-blur-sm border-b border-slate-800/90 shadow-sm"
+        >
+          <div
+            className={`max-w-7xl mx-auto px-2 sm:px-4 py-1.5 gap-1.5 sm:gap-2 text-[11px] sm:text-xs ${
+              isExpertMode ? 'grid grid-cols-3 sm:flex sm:items-center' : 'grid grid-cols-2 sm:flex sm:items-center'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => scrollToSection('section-admin')}
+              className="w-full sm:w-auto sm:shrink-0 inline-flex items-center justify-center sm:justify-start gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-md bg-slate-800/90 hover:bg-slate-700 border border-slate-700/80 text-slate-200 transition-colors min-w-0"
+            >
+              <span className="hidden sm:inline text-[10px] font-bold text-slate-400">01</span>
+              <span className="text-slate-400 shrink-0">CA:</span>
+              <span className="font-semibold tabular-nums text-white truncate">{realAgeYears}t {realAgeMonths}th</span>
+              <span className={`hidden sm:inline text-[10px] font-semibold ${gender === 'boy' ? 'text-sky-300' : 'text-rose-300'}`}>
+                ({gender === 'boy' ? 'Nam' : 'Nữ'})
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => scrollToSection('atlas-target')}
+              className={`w-full sm:w-auto sm:shrink-0 inline-flex items-center justify-center sm:justify-start gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-md border transition-colors min-w-0 ${
+                (isExpertMode ? expertBoneAgeYears !== '' : finalAgeYears !== '')
+                  ? 'bg-teal-950/60 hover:bg-teal-950 border-teal-800/70 text-teal-200'
+                  : 'bg-slate-800/70 hover:bg-slate-700 border-slate-700/70 text-slate-300'
+              }`}
+            >
+              <span className="hidden sm:inline text-[10px] font-bold opacity-75">02</span>
+              <span className="sm:hidden shrink-0">A1:</span>
+              <span className="hidden sm:inline shrink-0">Atlas 1:</span>
+              <span className="font-semibold tabular-nums truncate">
+                {isExpertMode
+                  ? (expertBoneAgeYears !== '' ? `${expertBoneAgeYears}t ${expertBoneAgeMonths || 0}th` : '--')
+                  : (finalAgeYears !== '' ? `${finalAgeYears}t ${finalAgeMonths || 0}th` : '--')}
+              </span>
+            </button>
+
+            {isExpertMode && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => scrollToSection('section-atlas2')}
+                  className={`w-full sm:w-auto sm:shrink-0 inline-flex items-center justify-center sm:justify-start gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-md border transition-colors min-w-0 ${
+                    dbacBoneAgeYears !== ''
+                      ? 'bg-teal-950/60 hover:bg-teal-950 border-teal-800/70 text-teal-200'
+                      : 'bg-slate-800/70 hover:bg-slate-700 border-slate-700/70 text-slate-300'
+                  }`}
+                >
+                  <span className="hidden sm:inline text-[10px] font-bold opacity-75">03</span>
+                  <span className="sm:hidden shrink-0">A2:</span>
+                  <span className="hidden sm:inline shrink-0">Atlas 2:</span>
+                  <span className="font-semibold tabular-nums truncate">
+                    {dbacBoneAgeYears !== '' ? `${dbacBoneAgeYears}t ${dbacBoneAgeMonths || 0}th` : '--'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => scrollToSection('section-txgai')}
+                  className={`w-full sm:w-auto sm:shrink-0 inline-flex items-center justify-center sm:justify-start gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-md border transition-colors min-w-0 ${
+                    parsedTxgAi?.baText
+                      ? 'bg-sky-950/60 hover:bg-sky-950 border-sky-800/70 text-sky-200'
+                      : 'bg-slate-800/70 hover:bg-slate-700 border-slate-700/70 text-slate-300'
+                  }`}
+                >
+                  <span className="hidden sm:inline text-[10px] font-bold opacity-75">04</span>
+                  <span className="sm:hidden shrink-0">AI:</span>
+                  <span className="hidden sm:inline shrink-0">TxgAI®:</span>
+                  <span className="font-semibold tabular-nums truncate">
+                    {parsedTxgAi?.baText ? parsedTxgAi.baText.replace(/\s*tuổi\s*/i, 't ').replace(/\s*tháng/i, 'th') : '--'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={expertBoneAgeYears === ''}
+                  onClick={() => scrollToSection('section-conclusion')}
+                  className={`w-full sm:w-auto sm:shrink-0 inline-flex items-center justify-center sm:justify-start gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-md border font-semibold transition-colors min-w-0 ${
+                    expertBoneAgeYears !== ''
+                      ? 'bg-teal-700/90 hover:bg-teal-600 border-teal-600 text-white'
+                      : 'bg-slate-800/40 border-slate-800 text-slate-500 cursor-not-allowed'
+                  }`}
+                >
+                  <span className="hidden sm:inline text-[10px] font-bold opacity-85">05</span>
+                  <span className="truncate">Kết luận</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => scrollToSection('section-records')}
+                  className="w-full sm:w-auto sm:shrink-0 sm:ml-auto inline-flex items-center justify-center sm:justify-start gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-md bg-slate-800/70 hover:bg-slate-700 border border-slate-700/70 text-slate-300 transition-colors min-w-0"
+                >
+                  <span className="sm:hidden truncate">DS</span>
+                  <span className="hidden sm:inline">Danh sách</span>
+                  <span className="px-1.5 py-0.2 rounded bg-slate-900 text-slate-300 text-[10px] font-semibold tabular-nums">
+                    {patientRecords.length}
+                  </span>
+                </button>
+              </>
+            )}
+          </div>
+        </nav>
+      )}
+
       <main className="max-w-7xl mx-auto px-2 sm:px-4 py-4 sm:py-6 space-y-5 sm:space-y-6">
         {/* Input Section */}
-        <section className="bg-slate-800/90 p-4 sm:p-5 rounded-xl border border-slate-700/80 shrink-0 flex flex-col gap-3 sm:gap-4 w-full">
+        <section id="section-admin" className="scroll-mt-32 bg-slate-800/90 p-4 sm:p-5 rounded-xl border border-slate-700/80 shrink-0 flex flex-col gap-3 sm:gap-4 w-full">
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-700/60">
+            <h2 className="text-sm sm:text-base font-semibold text-slate-100 flex items-center gap-2">
+              <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-teal-950/90 border border-teal-800/70 text-teal-300 text-xs font-bold tabular-nums shrink-0">01</span>
+              <span>Thông tin hành chính &amp; Phim chụp</span>
+            </h2>
+            {isPatientConfirmed && (
+              <span className="text-[11px] font-medium text-teal-300 bg-teal-950/60 border border-teal-800/60 px-2 py-0.5 rounded-md">
+                Đã xác nhận
+              </span>
+            )}
+          </div>
           <div className="grid grid-cols-2 lg:flex lg:flex-nowrap items-start gap-3 sm:gap-4 w-full">
             <div className="space-y-1.5 w-full lg:w-auto lg:flex-1 shrink-0">
               <label className="text-xs font-medium text-slate-400">{'Giới tính'}</label>
@@ -3882,7 +4168,7 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <div className="space-y-1.5 w-full lg:w-auto shrink-0" style={{ maxWidth: '140px' }}>
+            <div className="space-y-1.5 w-full lg:w-[144px] shrink-0">
               <label className="text-xs font-medium text-slate-400 flex items-center justify-between">
                 <span>{'Ngày sinh'}</span>
                 {isAgeManuallySet && (
@@ -4046,11 +4332,12 @@ export default function App() {
         {isPatientConfirmed && (
         <>
         {/* Atlas Comparison Section */}
-        <section id="atlas-target" className="space-y-4">
+        <section id="atlas-target" className="space-y-4 scroll-mt-32">
           <div className="flex items-center justify-between flex-wrap gap-3">
-            <h2 className="text-base sm:text-lg font-semibold text-slate-100">
+            <h2 className="text-base sm:text-lg font-semibold text-slate-100 flex items-center gap-2">
+              <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-teal-950/90 border border-teal-800/70 text-teal-300 text-xs font-bold tabular-nums shrink-0">02</span>
               <span className="hidden sm:inline">{isExpertMode ? 'Đối chiếu tuổi xương theo Atlas kĩ thuật số của Vicente Gilsanz và Osman Ratib' : 'Đối chiếu nhanh tuổi xương theo atlas mẫu (Vicente Gilsanz và Osman Ratib)'}</span>
-              <span className="sm:hidden">So Atlas Vincente & Ratib</span>
+              <span className="sm:hidden">So Atlas Vincente &amp; Ratib</span>
             </h2>
             <div className="flex items-center gap-2.5 flex-wrap">
               <button
@@ -4118,14 +4405,16 @@ export default function App() {
                   <button 
                     disabled={pageNumber <= 1}
                     onClick={() => setPageNumber(prev => prev - 1)}
-                    className="p-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed transition-colors text-slate-200"
+                    title="Trang trước (phím ←)"
+                    className="p-2 sm:p-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed transition-colors text-slate-200"
                   >
                     <ChevronLeft size={20} />
                   </button>
                   <button 
                     disabled={numPages ? pageNumber >= numPages : false}
                     onClick={() => setPageNumber(prev => prev + 1)}
-                    className="p-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed transition-colors text-slate-200"
+                    title="Trang sau (phím →)"
+                    className="p-2 sm:p-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed transition-colors text-slate-200"
                   >
                     <ChevronRight size={20} />
                   </button>
@@ -4339,9 +4628,10 @@ export default function App() {
 
         {/* DBAC Section */}
         {isExpertMode && currentDbacData.length > 0 && (
-          <section className="space-y-4">
+          <section id="section-atlas2" className="space-y-4 scroll-mt-32">
             <div className="flex items-center justify-between flex-wrap gap-3">
-              <h2 className="text-base sm:text-lg font-semibold text-slate-100">
+              <h2 className="text-base sm:text-lg font-semibold text-slate-100 flex items-center gap-2">
+                <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-teal-950/90 border border-teal-800/70 text-teal-300 text-xs font-bold tabular-nums shrink-0">03</span>
                 <span className="hidden sm:inline">Đối chiếu tuổi xương theo Atlas của Cree M. Gaskin và cộng sự</span>
                 <span className="sm:hidden">So Atlas Gaskin et al.</span>
               </h2>
@@ -4401,7 +4691,8 @@ export default function App() {
                           return next;
                         });
                       }}
-                      className="p-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed transition-colors text-slate-200"
+                      title="Trang trước (phím ←)"
+                      className="p-2 sm:p-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed transition-colors text-slate-200"
                     >
                       <ChevronLeft size={20} />
                     </button>
@@ -4416,7 +4707,8 @@ export default function App() {
                           return next;
                         });
                       }}
-                      className="p-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed transition-colors text-slate-200"
+                      title="Trang sau (phím →)"
+                      className="p-2 sm:p-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed transition-colors text-slate-200"
                     >
                       <ChevronRight size={20} />
                     </button>
@@ -5129,11 +5421,14 @@ export default function App() {
 
         {/* Đối chiếu TxgAI® by zCore (Level 3) */}
         {isExpertMode && (
-          <section className="space-y-4">
+          <section id="section-txgai" className="space-y-4 scroll-mt-32">
             <div className="flex items-center justify-between flex-wrap gap-3">
-              <h2 className="text-base sm:text-lg font-semibold text-slate-100 flex items-baseline gap-1.5 flex-wrap">
-                <span>Đối chiếu TxgAI® by</span>
-                <ZCoreWordmark dark className="text-base sm:text-lg" />
+              <h2 className="text-base sm:text-lg font-semibold text-slate-100 flex items-center gap-2 flex-wrap">
+                <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-teal-950/90 border border-teal-800/70 text-teal-300 text-xs font-bold tabular-nums shrink-0">04</span>
+                <span className="inline-flex items-baseline gap-1.5">
+                  <span>Đối chiếu TxgAI® by</span>
+                  <ZCoreWordmark dark className="text-base sm:text-lg" />
+                </span>
               </h2>
               <div className="flex items-center gap-2">
                 {txgAiRawText.trim() !== '' && (
@@ -5210,6 +5505,48 @@ export default function App() {
                               </span>
                             )}
                           </div>
+                          {parsedTxgAi.baTotalMonths !== null && (expertBoneAgeYears !== '' || dbacBoneAgeYears !== '') && (() => {
+                            const aiMonths = parsedTxgAi.baTotalMonths!;
+                            const a1Months = expertBoneAgeYears !== '' ? Number(expertBoneAgeYears) * 12 + Number(expertBoneAgeMonths || 0) : null;
+                            const a2Months = dbacBoneAgeYears !== '' ? Number(dbacBoneAgeYears) * 12 + Number(dbacBoneAgeMonths || 0) : null;
+                            const formatDelta = (diff: number) => {
+                              const rounded = Math.round(diff * 10) / 10;
+                              if (Math.abs(rounded) < 0.5) return 'Khớp';
+                              const sign = rounded > 0 ? '+' : '';
+                              return `${sign}${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} tháng`;
+                            };
+                            return (
+                              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800 text-[11px]">
+                                <span className="text-slate-400 font-medium">Đối chiếu chênh lệch (AI − Bác sĩ):</span>
+                                {a1Months !== null && (() => {
+                                  const d1 = aiMonths - a1Months;
+                                  const isDivergent = Math.abs(d1) > 6;
+                                  return (
+                                    <span className={`px-2 py-0.5 rounded border font-semibold tabular-nums ${
+                                      isDivergent
+                                        ? 'bg-amber-950/60 border-amber-700/70 text-amber-300'
+                                        : 'bg-teal-950/60 border-teal-800/70 text-teal-300'
+                                    }`}>
+                                      Δ Atlas 1: {formatDelta(d1)}
+                                    </span>
+                                  );
+                                })()}
+                                {a2Months !== null && (() => {
+                                  const d2 = aiMonths - a2Months;
+                                  const isDivergent = Math.abs(d2) > 6;
+                                  return (
+                                    <span className={`px-2 py-0.5 rounded border font-semibold tabular-nums ${
+                                      isDivergent
+                                        ? 'bg-amber-950/60 border-amber-700/70 text-amber-300'
+                                        : 'bg-teal-950/60 border-teal-800/70 text-teal-300'
+                                    }`}>
+                                      Δ Atlas 2: {formatDelta(d2)}
+                                    </span>
+                                  );
+                                })()}
+                              </div>
+                            );
+                          })()}
                         </div>
                       ) : (
                         <p className="text-xs text-amber-400">
@@ -5434,17 +5771,73 @@ export default function App() {
 
         {/* Conclusion Section */}
         {isExpertMode && expertBoneAgeYears !== '' && (
-            <section className="space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="text-base sm:text-lg font-semibold text-slate-100">{'Kết luận'}</h2>
-              </div>
-              <div className="p-4 md:p-6 bg-stone-50 border border-slate-200 rounded-xl relative group shadow-sm">
-                <div className="text-zinc-800 leading-relaxed font-sans text-sm md:text-base whitespace-pre-wrap">
-                  {renderExpertConclusionDisplay()}
+            <section id="section-conclusion" className="space-y-4 scroll-mt-32">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h2 className="text-base sm:text-lg font-semibold text-slate-100 flex items-center gap-2">
+                  <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-teal-950/90 border border-teal-800/70 text-teal-300 text-xs font-bold tabular-nums shrink-0">05</span>
+                  <span>Kết luận &amp; Xuất phiếu</span>
+                </h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border cursor-pointer select-none text-xs font-medium transition-colors ${
+                      isConsultation ? 'bg-teal-950/70 border-teal-700/80 text-teal-200' : 'bg-slate-800/90 hover:bg-slate-800 border-slate-700 text-slate-300'
+                    }`}
+                    title="Tick để đổi dòng ký bác sĩ thành Bác sĩ hội chẩn từ xa về tuổi xương"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isConsultation}
+                      onChange={e => setIsConsultation(e.target.checked)}
+                      className="rounded border-slate-600 text-teal-600 focus:ring-teal-500 w-3.5 h-3.5 accent-teal-600 cursor-pointer"
+                    />
+                    <span>Hội chẩn</span>
+                  </label>
+                  <label
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border cursor-pointer select-none text-xs font-medium transition-colors ${
+                      isLetterMode ? 'bg-teal-950/70 border-teal-700/80 text-teal-200' : 'bg-slate-800/90 hover:bg-slate-800 border-slate-700 text-slate-300'
+                    }`}
+                    title="Tick để tạo báo cáo dạng Thư diễn giải gửi khách hàng"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isLetterMode}
+                      onChange={e => setIsLetterMode(e.target.checked)}
+                      className="rounded border-slate-600 text-teal-600 focus:ring-teal-500 w-3.5 h-3.5 accent-teal-600 cursor-pointer"
+                    />
+                    <span>Tạo thư</span>
+                  </label>
+                  <label
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border cursor-pointer select-none text-xs font-medium transition-colors ${
+                      isHideAppendix ? 'bg-teal-950/70 border-teal-700/80 text-teal-200' : 'bg-slate-800/90 hover:bg-slate-800 border-slate-700 text-slate-300'
+                    }`}
+                    title="Tick để ẩn Trang Phụ lục A và cụm Chi tiết ở Trang Phụ lục A ở trang 1"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isHideAppendix}
+                      onChange={e => setIsHideAppendix(e.target.checked)}
+                      className="rounded border-slate-600 text-teal-600 focus:ring-teal-500 w-3.5 h-3.5 accent-teal-600 cursor-pointer"
+                    />
+                    <span>Ẩn Phụ lục</span>
+                  </label>
+                  <label
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border cursor-pointer select-none text-xs font-medium transition-colors ${
+                      isSigned ? 'bg-teal-950/70 border-teal-700/80 text-teal-200' : 'bg-slate-800/90 hover:bg-slate-800 border-slate-700 text-slate-300'
+                    }`}
+                    title="Tick để thêm chữ kí số của bác sĩ ở dưới dòng Phần mềm hỗ trợ"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isSigned}
+                      onChange={e => setIsSigned(e.target.checked)}
+                      className="rounded border-slate-600 text-teal-600 focus:ring-teal-500 w-3.5 h-3.5 accent-teal-600 cursor-pointer"
+                    />
+                    <span>Kí số</span>
+                  </label>
                 </div>
               </div>
 
-              {/* Horizontal Bone Morphology Checklist with On/Off toggles */}
+              {/* Horizontal Bone Morphology Checklist with On/Off toggles (above Preview for instant visual feedback) */}
               <div className="p-4 md:p-5 bg-slate-800/90 border border-slate-700/80 rounded-xl space-y-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
@@ -5563,22 +5956,38 @@ export default function App() {
                   })}
                 </div>
               </div>
+
+              {/* Live Report Preview Sheet */}
+              <div className="p-4 md:p-6 bg-stone-50 border border-slate-200 rounded-xl relative group shadow-sm">
+                <div className="text-zinc-800 leading-relaxed font-sans text-sm md:text-base whitespace-pre-wrap">
+                  {renderExpertConclusionDisplay()}
+                </div>
+              </div>
               
               {(() => {
                 const devZ = getDeviationAndZScore();
                 if (devZ && devZ.diffText && devZ.significanceText) {
                   const formattedBoneAge = expertBoneAgeYears !== '' ? `${expertBoneAgeYears} tuổi ${expertBoneAgeMonths || 0} tháng` : '-';
                   const dbacPopulated = dbacBoneAgeYears !== '';
-                  let dbacFormatted = '-';
+                  const summaryParts: string[] = [`${formattedBoneAge} (Gilsanz & Ratib)`];
                   if (dbacPopulated) {
                     const baDecimal = Number(dbacBoneAgeYears) + Number(dbacBoneAgeMonths || 0) / 12;
                     const bxAge = getBxChina05Age(baDecimal, gender);
                     const bxYears = Math.floor(bxAge);
                     const bxMonths = Math.round((bxAge - bxYears) * 12);
                     const bxFormatted = bxMonths === 12 ? `${bxYears + 1} tuổi 0 tháng` : `${bxYears} tuổi ${bxMonths} tháng`;
-                    dbacFormatted = `${dbacBoneAgeYears} tuổi ${dbacBoneAgeMonths || 0} tháng (Gaskin et al); ${bxFormatted} (BX-China05, Zhang et al)`;
+                    summaryParts.push(`${dbacBoneAgeYears} tuổi ${dbacBoneAgeMonths || 0} tháng (Gaskin et al)`);
+                    if (parsedTxgAi?.baText) {
+                      summaryParts.push(`${parsedTxgAi.baText} (TxgAI® - tham khảo)`);
+                    }
+                    summaryParts.push(`${bxFormatted} (BX-China05, Zhang et al)`);
+                  } else {
+                    summaryParts.push('-');
+                    if (parsedTxgAi?.baText) {
+                      summaryParts.push(`${parsedTxgAi.baText} (TxgAI® - tham khảo)`);
+                    }
                   }
-                  const boneAgeSummary = `Áp dụng phương pháp GP với 2 atlas, bác sĩ lâm sàng ghi nhận tuổi xương ước tính: ${formattedBoneAge} (Gilsanz & Ratib); ${dbacFormatted}.`;
+                  const boneAgeSummary = `Áp dụng phương pháp GP với 2 atlas, bác sĩ lâm sàng ghi nhận tuổi xương ước tính: ${summaryParts.join('; ')}.`;
                   const shortText = `${boneAgeSummary} ${devZ.shortDeltaText}`;
                   return (
                     <div className="p-4 md:p-5 bg-slate-800/90 border border-slate-700/80 rounded-xl relative group">
@@ -5586,80 +5995,46 @@ export default function App() {
                         <span className="font-semibold text-teal-300 mr-2">Kết luận rút gọn:</span>
                         {shortText}
                         <button 
+                          type="button"
                           onClick={() => {
                             navigator.clipboard.writeText(shortText);
-                            alert('Đã sao chép kết luận rút gọn!');
+                            setShortCopied(true);
+                            window.setTimeout(() => setShortCopied(false), 1800);
+                            showToast('Đã sao chép kết luận rút gọn', 'success');
                           }}
-                          className="inline-flex items-center ml-2 p-1.5 bg-slate-700 text-slate-200 hover:bg-slate-600 rounded-md transition-colors align-middle"
+                          className={`inline-flex items-center gap-1 ml-2 px-2 py-1 rounded-md text-xs font-medium transition-colors align-middle ${
+                            shortCopied
+                              ? 'bg-teal-700 text-white'
+                              : 'bg-slate-700 text-slate-200 hover:bg-slate-600'
+                          }`}
                           title="Sao chép kết luận rút gọn"
                         >
-                          <Copy size={15} />
+                          {shortCopied ? <Check size={14} /> : <Copy size={14} />}
+                          <span>{shortCopied ? 'Đã sao chép' : 'Sao chép'}</span>
                         </button>
-                        <label
-                          className="inline-flex items-center gap-1.5 ml-3 px-2.5 py-1 bg-slate-900/80 hover:bg-slate-900 border border-slate-700 rounded-md cursor-pointer align-middle select-none text-xs font-medium text-slate-300 transition-colors"
-                          title="Tick để đổi dòng ký bác sĩ thành Bác sĩ hội chẩn từ xa về tuổi xương"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={isConsultation}
-                            onChange={e => setIsConsultation(e.target.checked)}
-                            className="rounded border-slate-600 text-teal-600 focus:ring-teal-500 w-3.5 h-3.5 accent-teal-600 cursor-pointer"
-                          />
-                          <span>Hội chẩn</span>
-                        </label>
-                        <label
-                          className="inline-flex items-center gap-1.5 ml-2 px-2.5 py-1 bg-slate-900/80 hover:bg-slate-900 border border-slate-700 rounded-md cursor-pointer align-middle select-none text-xs font-medium text-slate-300 transition-colors"
-                          title="Tick để tạo báo cáo dạng Thư diễn giải gửi khách hàng"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={isLetterMode}
-                            onChange={e => setIsLetterMode(e.target.checked)}
-                            className="rounded border-slate-600 text-teal-600 focus:ring-teal-500 w-3.5 h-3.5 accent-teal-600 cursor-pointer"
-                          />
-                          <span>Tạo thư</span>
-                        </label>
-                        <label
-                          className="inline-flex items-center gap-1.5 ml-2 px-2.5 py-1 bg-slate-900/80 hover:bg-slate-900 border border-slate-700 rounded-md cursor-pointer align-middle select-none text-xs font-medium text-slate-300 transition-colors"
-                          title="Tick để ẩn Trang Phụ lục A và cụm Chi tiết ở Trang Phụ lục A ở trang 1"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={isHideAppendix}
-                            onChange={e => setIsHideAppendix(e.target.checked)}
-                            className="rounded border-slate-600 text-teal-600 focus:ring-teal-500 w-3.5 h-3.5 accent-teal-600 cursor-pointer"
-                          />
-                          <span>Ẩn Phụ lục</span>
-                        </label>
-                        <label
-                          className="inline-flex items-center gap-1.5 ml-2 px-2.5 py-1 bg-slate-900/80 hover:bg-slate-900 border border-slate-700 rounded-md cursor-pointer align-middle select-none text-xs font-medium text-slate-300 transition-colors"
-                          title="Tick để thêm chữ kí số của bác sĩ ở dưới dòng Phần mềm hỗ trợ"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={isSigned}
-                            onChange={e => setIsSigned(e.target.checked)}
-                            className="rounded border-slate-600 text-teal-600 focus:ring-teal-500 w-3.5 h-3.5 accent-teal-600 cursor-pointer"
-                          />
-                          <span>Kí số</span>
-                        </label>
                       </div>
                       
                       <div className="flex flex-wrap items-center gap-2.5 mt-4 pt-4 border-t border-slate-700/80">
                         <button 
+                          type="button"
                           onClick={() => promptExportConfirm('docx')}
-                          className="flex items-center px-4 py-2 bg-slate-700 hover:bg-slate-600 border border-slate-600 text-slate-100 text-sm font-medium rounded-lg transition-colors"
+                          disabled={isExportingWord}
+                          className="flex items-center px-4 py-2 bg-slate-700 hover:bg-slate-600 border border-slate-600 disabled:opacity-60 text-slate-100 text-sm font-medium rounded-lg transition-colors"
                         >
-                          <FileType size={16} className="mr-2" /> Xuất Word
+                          {isExportingWord ? <Loader2 size={16} className="mr-2 animate-spin" /> : <FileType size={16} className="mr-2" />}
+                          {isExportingWord ? 'Đang xuất Word...' : 'Xuất Word'}
                         </button>
                         <button 
+                          type="button"
                           onClick={() => promptExportConfirm('pdf')}
                           disabled={isExportingPdf}
                           className="flex items-center px-4 py-2 bg-teal-700 hover:bg-teal-600 border border-teal-600/80 disabled:opacity-60 text-white text-sm font-medium rounded-lg transition-colors"
                         >
-                          <FileText size={16} className="mr-2" /> {isExportingPdf ? 'Đang xuất PDF...' : 'Xuất PDF'}
+                          {isExportingPdf ? <Loader2 size={16} className="mr-2 animate-spin" /> : <FileText size={16} className="mr-2" />}
+                          {isExportingPdf ? 'Đang xuất PDF...' : 'Xuất PDF'}
                         </button>
                         <button 
+                          type="button"
                           onClick={() => promptExportConfirm('reset')}
                           className="flex items-center px-4 py-2 bg-slate-900/80 hover:bg-slate-700 border border-slate-700 text-slate-300 text-sm font-medium rounded-lg transition-colors md:ml-auto"
                         >
@@ -5691,23 +6066,55 @@ export default function App() {
 
         {/* Patient Records Dashboard */}
         {isExpertMode && (
-          <section className="bg-slate-800/90 p-4 sm:p-5 rounded-xl border border-slate-700/80 mt-6 space-y-4 overflow-hidden">
-            <div className="flex flex-col xl:flex-row justify-between items-start xl:items-center gap-4">
-              <h2 className="text-base sm:text-lg font-semibold text-slate-100">Danh sách kết quả</h2>
-              <div className="flex flex-wrap gap-2 w-full xl:w-auto">
+          <section id="section-records" className="scroll-mt-32 bg-slate-800/90 p-4 sm:p-5 rounded-xl border border-slate-700/80 mt-6 space-y-4 overflow-hidden">
+            <div className="flex flex-col xl:flex-row justify-between items-start xl:items-center gap-3">
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <h2 className="text-base sm:text-lg font-semibold text-slate-100">Danh sách kết quả</h2>
+                <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-700 text-slate-300 text-xs font-medium tabular-nums">
+                  {recordSearchQuery.trim()
+                    ? `${filteredPatientRecords.length} / ${patientRecords.length} ca`
+                    : `${patientRecords.length} ca`}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 w-full xl:w-auto">
+                <div className="relative flex-1 sm:flex-initial sm:w-56 min-w-[180px]">
+                  <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={recordSearchQuery}
+                    onChange={e => setRecordSearchQuery(e.target.value)}
+                    placeholder="Tìm tên, mã BN, ngày..."
+                    aria-label="Tìm kiếm trong danh sách kết quả"
+                    className="w-full bg-slate-900 border border-slate-700/80 text-slate-100 placeholder:text-slate-500 rounded-lg pl-8 pr-7 py-2 text-xs sm:text-sm focus:outline-none focus:border-teal-500 transition-colors"
+                  />
+                  {recordSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setRecordSearchQuery('')}
+                      aria-label="Xoá từ khoá tìm kiếm"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 p-0.5"
+                    >
+                      <X size={13} />
+                    </button>
+                  )}
+                </div>
                 <button
-                  onClick={handleSavePatient}
-                  className="flex-1 xl:flex-none flex items-center justify-center px-3.5 py-2 rounded-lg bg-teal-700 hover:bg-teal-600 text-white transition-colors text-sm font-medium min-w-0 sm:min-w-[130px]"
+                  type="button"
+                  onClick={() => handleSavePatient()}
+                  className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 rounded-lg bg-teal-700 hover:bg-teal-600 text-white transition-colors text-sm font-medium min-w-0 sm:min-w-[120px]"
+                  title="Lưu ca hiện tại (Ctrl+S)"
                 >
-                  <Copy size={15} className="inline sm:mr-1.5" /> <span className="hidden sm:inline">Lưu Case</span>
+                  {savedFeedback ? <Check size={15} className="inline sm:mr-1.5" /> : <Save size={15} className="inline sm:mr-1.5" />}
+                  <span className="hidden sm:inline">{savedFeedback ? 'Đã lưu' : 'Lưu Case'}</span>
                 </button>
                 <button
+                  type="button"
                   onClick={handleExportRecords}
-                  className="flex-1 xl:flex-none flex items-center justify-center px-3.5 py-2 rounded-lg bg-slate-700 hover:bg-slate-600 border border-slate-600 text-slate-100 transition-colors text-sm font-medium min-w-0 sm:min-w-[130px]"
+                  className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 rounded-lg bg-slate-700 hover:bg-slate-600 border border-slate-600 text-slate-100 transition-colors text-sm font-medium min-w-0 sm:min-w-[110px]"
                 >
                   <Download size={15} className="inline sm:mr-1.5" /> <span className="hidden sm:inline">Sao lưu</span>
                 </button>
-                <label className="flex-1 xl:flex-none flex items-center justify-center px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 transition-colors text-sm font-medium cursor-pointer text-center min-w-0 sm:min-w-[130px]">
+                <label className="flex-1 sm:flex-none flex items-center justify-center px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 transition-colors text-sm font-medium cursor-pointer text-center min-w-0 sm:min-w-[115px]">
                   <Upload size={15} className="inline sm:mr-1.5" /> <span className="hidden sm:inline">Khôi phục</span>
                   <input type="file" accept=".json" onChange={handleImportRecords} className="hidden" />
                 </label>
@@ -5719,24 +6126,24 @@ export default function App() {
                 <thead className="text-xs text-slate-400 bg-slate-900/80 border-b border-slate-700/80">
                   <tr>
                     <th className="px-4 py-3 font-semibold">Khám</th>
-                    <th className="px-4 py-3 font-semibold">Tên & ID</th>
+                    <th className="px-4 py-3 font-semibold">Tên &amp; ID</th>
                     <th className="px-4 py-3 font-semibold">Tuổi</th>
                     <th className="px-4 py-3 font-semibold">Giới tính</th>
                     <th className="px-4 py-3 font-semibold">Lý do</th>
-                    <th className="px-4 py-3 font-semibold">Glisanz-Osman</th>
+                    <th className="px-4 py-3 font-semibold">Gilsanz-Ratib</th>
                     <th className="px-4 py-3 font-semibold">Gaskin et al</th>
                     <th className="px-4 py-3 font-semibold text-center">Thao tác</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800">
-                  {patientRecords.length === 0 ? (
+                  {filteredPatientRecords.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="px-4 py-12 text-center text-slate-500 font-medium">
-                        Chưa có ca bệnh lưu trữ.
+                        {patientRecords.length === 0 ? 'Chưa có ca bệnh lưu trữ.' : 'Không tìm thấy ca bệnh phù hợp.'}
                       </td>
                     </tr>
                   ) : (
-                    patientRecords.map((record) => (
+                    filteredPatientRecords.map((record) => (
                       <tr key={record.id} className="hover:bg-slate-800/50 transition-colors group">
                         <td className="px-4 py-3 whitespace-nowrap text-slate-400 tabular-nums">{record.examDate}</td>
                         <td className="px-4 py-3">
@@ -5756,18 +6163,34 @@ export default function App() {
                         <td className="px-4 py-3 whitespace-nowrap">
                           {record.boneAge2 ? <span className="text-teal-300 text-xs font-mono tabular-nums">{record.boneAge2}</span> : '-'}
                         </td>
-                        <td className="px-4 py-3 text-center">
-                          <button
-                            onClick={() => {
-                              if (window.confirm('Bạn có chắc chắn muốn xoá ca này không?')) {
-                                handleDeleteRecord(record.id);
-                              }
-                            }}
-                            className="text-slate-400 hover:text-rose-300 hover:bg-rose-950/40 p-1.5 rounded-md transition-colors"
-                            title="Xoá ca này"
-                          >
-                            <X size={16} />
-                          </button>
+                        <td className="px-4 py-3 text-center whitespace-nowrap">
+                          {confirmDeleteId === record.id ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteRecord(record.id)}
+                                className="px-2 py-1 rounded-md bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold transition-colors"
+                              >
+                                Xoá
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="px-2 py-1 rounded-md bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs font-medium transition-colors"
+                              >
+                                Huỷ
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(record.id)}
+                              className="text-slate-400 hover:text-rose-300 hover:bg-rose-950/40 p-1.5 rounded-md transition-colors"
+                              title="Xoá ca này"
+                            >
+                              <Trash2 size={15} />
+                            </button>
+                          )}
                         </td>
                       </tr>
                     ))
@@ -5899,16 +6322,25 @@ export default function App() {
                       if (!devZ) return '-';
                       const formattedBoneAge = expertBoneAgeYears !== '' ? `${expertBoneAgeYears} tuổi ${expertBoneAgeMonths || 0} tháng` : '-';
                       const dbacPopulated = dbacBoneAgeYears !== '';
-                      let dbacFormatted = '-';
+                      const summaryParts: string[] = [`${formattedBoneAge} (Gilsanz & Ratib)`];
                       if (dbacPopulated) {
                         const baDecimal = Number(dbacBoneAgeYears) + Number(dbacBoneAgeMonths || 0) / 12;
                         const bxAge = getBxChina05Age(baDecimal, gender);
                         const bxYears = Math.floor(bxAge);
                         const bxMonths = Math.round((bxAge - bxYears) * 12);
                         const bxFormatted = bxMonths === 12 ? `${bxYears + 1} tuổi 0 tháng` : `${bxYears} tuổi ${bxMonths} tháng`;
-                        dbacFormatted = `${dbacBoneAgeYears} tuổi ${dbacBoneAgeMonths || 0} tháng (Gaskin et al); ${bxFormatted} (BX-China05, Zhang et al)`;
+                        summaryParts.push(`${dbacBoneAgeYears} tuổi ${dbacBoneAgeMonths || 0} tháng (Gaskin et al)`);
+                        if (parsedTxgAi?.baText) {
+                          summaryParts.push(`${parsedTxgAi.baText} (TxgAI® - tham khảo)`);
+                        }
+                        summaryParts.push(`${bxFormatted} (BX-China05, Zhang et al)`);
+                      } else {
+                        summaryParts.push('-');
+                        if (parsedTxgAi?.baText) {
+                          summaryParts.push(`${parsedTxgAi.baText} (TxgAI® - tham khảo)`);
+                        }
                       }
-                      const boneAgeSummary = `Áp dụng phương pháp GP với 2 atlas, bác sĩ lâm sàng ghi nhận tuổi xương ước tính: ${formattedBoneAge} (Gilsanz & Ratib); ${dbacFormatted}.`;
+                      const boneAgeSummary = `Áp dụng phương pháp GP với 2 atlas, bác sĩ lâm sàng ghi nhận tuổi xương ước tính: ${summaryParts.join('; ')}.`;
                       return `${boneAgeSummary} ${devZ.shortDeltaText}`;
                     })()}
                   </span>
@@ -6199,6 +6631,29 @@ export default function App() {
           AI
         </a>
       </div>
+      {/* Global Non-Blocking Toast Notification */}
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            initial={{ opacity: 0, y: 16 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            role="status"
+            aria-live="polite"
+            className={`fixed bottom-12 left-1/2 -translate-x-1/2 z-[120] px-4 py-2 rounded-lg border shadow-xl text-xs sm:text-sm font-medium flex items-center gap-2 whitespace-nowrap max-w-[92vw] ${
+              toast.tone === 'error'
+                ? 'bg-rose-950/95 border-rose-700/80 text-rose-100'
+                : toast.tone === 'info'
+                ? 'bg-slate-800/95 border-slate-600/80 text-slate-100'
+                : 'bg-teal-950/95 border-teal-700/80 text-teal-100'
+            }`}
+          >
+            {toast.tone === 'error' ? <X size={15} className="text-rose-400 shrink-0" /> : <Check size={15} className="text-teal-400 shrink-0" />}
+            <span className="truncate">{toast.message}</span>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       <div className="fixed bottom-0 left-0 right-0 z-50 bg-slate-950/95 border-t border-slate-800 text-slate-400 text-[10px] sm:text-xs font-medium py-1.5 px-4 overflow-hidden flex items-center w-full">
         <div className="animate-marquee-mobile sm:w-full sm:text-center w-full tracking-wide">
           KẾT QUẢ DO BÁC SĨ PHÂN TÍCH THỦ CÔNG - KHÔNG PHẢI SẢN PHẨM CỦA TRÍ TUỆ NHÂN TẠO (AI)
