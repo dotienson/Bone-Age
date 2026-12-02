@@ -1,3 +1,4 @@
+import './polyfills';
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
@@ -62,9 +63,13 @@ document.addEventListener(
 );
 
 // Prevent zooming via gestures
-document.addEventListener('gesturestart', (e) => {
-  e.preventDefault();
-});
+document.addEventListener(
+  'gesturestart',
+  (e) => {
+    e.preventDefault();
+  },
+  { passive: false }
+);
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { ChevronLeft, ChevronRight, Copy, Check, CheckCheck, Info, Languages, User, FileText, Search, Lock, Camera, Upload, Eye, EyeOff, X, RotateCcw, LogOut, ChevronDown, Download, FileType, Dog, BookOpen, Contrast, Columns, FlipHorizontal, FlipVertical, Save, Loader2, Trash2 } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Copy, Check, CheckCheck, Info, Languages, User, FileText, Search, Lock, Camera, Upload, Eye, EyeOff, X, RotateCcw, LogOut, ChevronDown, Download, FileType, Dog, BookOpen, Contrast, Columns, FlipHorizontal, FlipVertical, Save, Loader2, Trash2, AlertTriangle } from 'lucide-react';
 import { Document as DocxDocument, Packer, Paragraph, TextRun, AlignmentType, SectionType, BorderStyle, PageBorderDisplay, PageBorderOffsetFrom, Table, TableRow, TableCell, WidthType, VerticalAlign, UnderlineType, ImageRun } from 'docx';
 import { saveAs } from 'file-saver';
 import { jsPDF } from 'jspdf';
@@ -16,7 +16,7 @@ import { DBAC_DATA_BOY } from './dbac_data';
 import { DBAC_DATA_GIRL } from './dbac_data_girl';
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-  'pdfjs-dist/build/pdf.worker.min.mjs',
+  'pdfjs-dist/legacy/build/pdf.worker.min.mjs',
   import.meta.url,
 ).toString();
 
@@ -79,6 +79,7 @@ const MagnifiablePage = ({ pageNumber, width, isActive, cropTopTwoThirds }: { pa
         renderTextLayer={false}
         renderAnnotationLayer={false}
         width={width}
+        onRenderError={() => {}}
         className={`bg-white ${isActive ? 'cursor-none' : ''}`}
       />
       {isActive && (
@@ -105,6 +106,7 @@ const MagnifiablePage = ({ pageNumber, width, isActive, cropTopTwoThirds }: { pa
               renderTextLayer={false}
               renderAnnotationLayer={false}
               width={width * ZOOM_LEVEL}
+              onRenderError={() => {}}
               className="bg-white pointer-events-none"
             />
           </div>
@@ -450,9 +452,53 @@ const verifyClientSessionToken = async (token: string | null): Promise<'premium'
   }
 };
 
+const safeStorageGet = (key: string): string | null => {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+};
+
+const safeStorageSet = (key: string, value: string): void => {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {}
+};
+
+const safeStorageRemove = (key: string): void => {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {}
+};
+
+const copyTextSafely = async (text: string): Promise<boolean> => {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+};
+
 const getStoredTokenRole = (): 'premium' | 'expert' | null => {
   try {
-    const token = localStorage.getItem(AUTH_TOKEN_KEY);
+    const token = safeStorageGet(AUTH_TOKEN_KEY);
     if (!token || !token.includes('.')) return null;
     const [encodedPayload] = token.split('.');
     const payload = JSON.parse(atob(encodedPayload));
@@ -469,7 +515,7 @@ const getInitialDraft = () => {
     const auth = getStoredTokenRole();
     if (!auth) return {};
     const key = auth === 'expert' ? 'dualGP_draft_state_expert' : 'dualGP_draft_state_premium';
-    const saved = localStorage.getItem(key);
+    const saved = safeStorageGet(key);
     if (saved) return JSON.parse(saved);
   } catch (e) {}
   return {};
@@ -499,7 +545,7 @@ const NormalDistributionChart = ({ zScores }: { zScores: { name: string, z: numb
     <div className="w-full mt-2">
       {/* Desktop View: Bell Curve */}
       <div className="hidden md:block w-full h-56 mx-auto mb-6 max-w-2xl">
-        <ResponsiveContainer width="100%" height="100%">
+        <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
           <AreaChart data={data} margin={{ top: 20, right: 30, bottom: 0, left: 30 }}>
             {/* Shaded area for -2 to +2 Z-score */}
             {/* @ts-ignore */}
@@ -630,6 +676,7 @@ interface ParsedTxgAiData {
   baText: string | null;
   baTotalMonths: number | null;
   caText: string | null;
+  caTotalMonths: number | null;
   ciText: string | null;
   zScoreText: string | null;
   hasHighUncertainty: boolean;
@@ -671,12 +718,20 @@ const extractYearsMonthsText = (rawVal: string): string | null => {
 const parseTxgAiReport = (raw: string): ParsedTxgAiData | null => {
   if (!raw || !raw.trim()) return null;
 
-  const genderMatch = raw.match(/giới(?:\s+tính)?\s*[:\-]\s*(nam|nữ)/i);
+  const genderMatch =
+    raw.match(/giới(?:\s+tính)?\s*[:\-]\s*(nam|nữ)/i) ||
+    raw.match(/(?:^|[(\[,])\s*(nam|nữ)\s*(?=,\s*tuổi\s*thực|\))/i);
   const genderLabel: 'nam' | 'nữ' | null = genderMatch
     ? (genderMatch[1].toLowerCase() === 'nam' ? 'nam' : 'nữ')
     : null;
 
-  const baLineMatch = raw.match(/tuổi\s*xương(?:\s*\(\s*BA\s*\))?\s*[:\-]\s*([^\n\r]+)/i);
+  const txgIqLineMatch = raw.match(
+    /(?:TxgIQ(?:\s+DualVision)?|TxgAI®?)(?:\s*\(\s*BA\s*\))?(?:\s*[:\-]|\s+)(.+?)(?=\s*(?:;|\.\s|\.$|[\n\r]|$))/i
+  );
+  const oldBaLineMatch = !txgIqLineMatch
+    ? raw.match(/(?:^|[\n\r•\-])\s*tuổi\s*xương(?:\s*\(\s*BA\s*\))?\s*[:\-]\s*([^\n\r]+)/i)
+    : null;
+  const baLineMatch = txgIqLineMatch || oldBaLineMatch;
   const baText = baLineMatch ? extractYearsMonthsText(baLineMatch[1]) : null;
   let baTotalMonths: number | null = null;
   if (baLineMatch) {
@@ -697,11 +752,31 @@ const parseTxgAiReport = (raw: string): ParsedTxgAiData | null => {
     }
   }
 
-  const caLineMatch = raw.match(/tuổi\s*thực(?:\s*\(\s*CA\s*\))?\s*[:\-]\s*([^\n\r]+)/i);
+  const caLineMatch =
+    raw.match(/tuổi\s*thực(?:\s*\(\s*CA\s*\))?\s*[:\-]\s*([^\n\r]+)/i) ||
+    raw.match(/tuổi\s*thực(?:\s*\(\s*CA\s*\))?\s+(\d+(?:[.,]\d+)?\s*(?:năm|tuổi)(?:\s+\d+(?:[.,]\d+)?\s*tháng)?|\d+(?:[.,]\d+)?\s*tháng)/i);
   const caText = caLineMatch ? extractYearsMonthsText(caLineMatch[1]) : null;
+  let caTotalMonths: number | null = null;
+  if (caLineMatch) {
+    const caRaw = caLineMatch[1];
+    const parenCaMonthsMatch = caRaw.match(/\(\s*(\d+(?:[.,]\d+)?)\s*tháng\s*\)/i);
+    if (parenCaMonthsMatch) {
+      caTotalMonths = parseFloat(parenCaMonthsMatch[1].replace(',', '.'));
+    } else if (caText) {
+      const ymM = caText.match(/(\d+(?:[.,]\d+)?)\s*(?:năm|tuổi)(?:\s+(\d+(?:[.,]\d+)?)\s*tháng)?/i);
+      if (ymM) {
+        const y = parseFloat(ymM[1].replace(',', '.'));
+        const m = ymM[2] !== undefined ? parseFloat(ymM[2].replace(',', '.')) : 0;
+        caTotalMonths = y * 12 + m;
+      } else {
+        const mOnly = caText.match(/(\d+(?:[.,]\d+)?)\s*tháng/i);
+        if (mOnly) caTotalMonths = parseFloat(mOnly[1].replace(',', '.'));
+      }
+    }
+  }
 
   let ciText: string | null = null;
-  const ciLineMatch = raw.match(/khoảng\s*tin\s*cậy\s*95%\s*[:\-]\s*([^\n\r]+)/i);
+  const ciLineMatch = raw.match(/(?:khoảng\s*tin\s*cậy\s*95%|95%\s*CI)\s*(?:[:\-]\s*|\s+)([^\n\r.;]+)/i);
   if (ciLineMatch) {
     const ciVal = ciLineMatch[1].trim();
     const numRangeMatch = ciVal.match(
@@ -720,7 +795,7 @@ const parseTxgAiReport = (raw: string): ParsedTxgAiData | null => {
   }
 
   let zScoreText: string | null = null;
-  const zMatch = raw.match(/z[\s-]*score\s*[:\-]\s*([+\-−±]?\s*\d+(?:[.,]\d+)?(?:\s*SD)?)/i);
+  const zMatch = raw.match(/z[\s-]*score\s*(?:[:\-]\s*|\s+)([+\-−±]?\s*\d+(?:[.,]\d+)?(?:\s*SD)?)/i);
   if (zMatch) {
     zScoreText = zMatch[1]
       .replace(/−/g, '-')
@@ -764,13 +839,14 @@ const parseTxgAiReport = (raw: string): ParsedTxgAiData | null => {
   }
 
   const bodyText = `${body}.`;
-  const plainLine = `- Kết quả phân tích độc lập của TxgAI® zCore (ConvNeXtV2) (tham khảo): ${bodyText}`;
+  const plainLine = `- Kết quả phân tích độc lập của TxgIQ DualVision zCore (ConvNeXtV2) (tham khảo): ${bodyText}`;
 
   return {
     genderLabel,
     baText,
     baTotalMonths,
     caText,
+    caTotalMonths,
     ciText,
     zScoreText,
     hasHighUncertainty,
@@ -847,7 +923,7 @@ export default function App() {
   const [showRef, setShowRef] = useState(false);
   
   const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const [isAuthChecking, setIsAuthChecking] = useState(() => Boolean(localStorage.getItem(AUTH_TOKEN_KEY)));
+  const [isAuthChecking, setIsAuthChecking] = useState(() => Boolean(safeStorageGet(AUTH_TOKEN_KEY)));
   const [isVerifyingPasscode, setIsVerifyingPasscode] = useState(false);
   const [authError, setAuthError] = useState<string>('');
   const [isExpertMode, setIsExpertMode] = useState(false);
@@ -909,7 +985,7 @@ export default function App() {
     const auth = getStoredTokenRole();
     if (!auth) return [];
     const key = auth === 'expert' ? 'dualGP_patients_expert' : 'dualGP_patients_premium';
-    const saved = localStorage.getItem(key);
+    const saved = safeStorageGet(key);
     if (saved) {
       try { return JSON.parse(saved); } catch (e) { return []; }
     }
@@ -918,7 +994,7 @@ export default function App() {
 
   useEffect(() => {
     const key = isExpertMode ? 'dualGP_patients_expert' : 'dualGP_patients_premium';
-    localStorage.setItem(key, JSON.stringify(patientRecords));
+    safeStorageSet(key, JSON.stringify(patientRecords));
   }, [patientRecords, isExpertMode]);
 
   const handleSavePatient = (silent = false) => {
@@ -1034,8 +1110,8 @@ export default function App() {
   }, [isExpertMode, isPatientConfirmed]);
 
   useEffect(() => {
-    localStorage.removeItem('boneAgeAuth');
-    const token = localStorage.getItem(AUTH_TOKEN_KEY);
+    safeStorageRemove('boneAgeAuth');
+    const token = safeStorageGet(AUTH_TOKEN_KEY);
     if (!token) {
       setIsAuthenticated(false);
       setIsAuthChecking(false);
@@ -1050,7 +1126,7 @@ export default function App() {
           setIsAuthenticated(true);
           setIsExpertMode(verifiedRole === 'expert');
         } else {
-          localStorage.removeItem(AUTH_TOKEN_KEY);
+          safeStorageRemove(AUTH_TOKEN_KEY);
           setIsAuthenticated(false);
         }
       })
@@ -1117,7 +1193,46 @@ export default function App() {
   const [isSauvegrainVisible, setIsSauvegrainVisible] = useState<boolean>(false);
   const [txgAiRawText, setTxgAiRawText] = useState<string>(initialDraft.txgAiRawText ?? '');
   const [isTxgAiVisible, setIsTxgAiVisible] = useState<boolean>(true);
-  const parsedTxgAi = useMemo(() => parseTxgAiReport(txgAiRawText), [txgAiRawText]);
+  const rawParsedTxgAi = useMemo(() => parseTxgAiReport(txgAiRawText), [txgAiRawText]);
+  const txgAiConflict = useMemo(() => {
+    if (!rawParsedTxgAi) return null;
+    const currentGenderLabel: 'nam' | 'nữ' = gender === 'boy' ? 'nam' : 'nữ';
+    const currentCaMonths = realAgeYears * 12 + realAgeMonths;
+    const genderMismatch =
+      rawParsedTxgAi.genderLabel !== null &&
+      rawParsedTxgAi.genderLabel !== currentGenderLabel;
+    const ageMismatch =
+      rawParsedTxgAi.caTotalMonths !== null &&
+      Math.abs(rawParsedTxgAi.caTotalMonths - currentCaMonths) >= 0.5;
+    if (!genderMismatch && !ageMismatch) return null;
+    return {
+      genderMismatch,
+      ageMismatch,
+      currentGenderLabel,
+      aiGenderLabel: rawParsedTxgAi.genderLabel,
+      currentCaText: `${realAgeYears} tuổi ${realAgeMonths} tháng`,
+      aiCaText: rawParsedTxgAi.caText,
+    };
+  }, [rawParsedTxgAi, gender, realAgeYears, realAgeMonths]);
+  const parsedTxgAi = useMemo(
+    () => (txgAiConflict ? null : rawParsedTxgAi),
+    [rawParsedTxgAi, txgAiConflict]
+  );
+  const lastConflictToastKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (!txgAiRawText.trim() || !txgAiConflict) {
+      lastConflictToastKeyRef.current = '';
+      return;
+    }
+    const key = `${txgAiConflict.genderMismatch ? 'g' : ''}-${txgAiConflict.ageMismatch ? 'a' : ''}-${txgAiConflict.aiGenderLabel ?? ''}-${txgAiConflict.aiCaText ?? ''}-${gender}-${realAgeYears}-${realAgeMonths}`;
+    if (lastConflictToastKeyRef.current !== key) {
+      lastConflictToastKeyRef.current = key;
+      const parts: string[] = [];
+      if (txgAiConflict.genderMismatch) parts.push('giới tính');
+      if (txgAiConflict.ageMismatch) parts.push('tuổi thực');
+      showToast(`Đã chặn đồng bộ TxgIQ: xung đột ${parts.join(' & ')}`, 'error');
+    }
+  }, [txgAiRawText, txgAiConflict, gender, realAgeYears, realAgeMonths]);
   const [xrayDate, setXrayDate] = useState<string>(() => {
     if (initialDraft.xrayDate) return initialDraft.xrayDate;
     const d = new Date();
@@ -1305,7 +1420,7 @@ export default function App() {
     };
     if (isAuthenticated) {
       const key = isExpertMode ? 'dualGP_draft_state_expert' : 'dualGP_draft_state_premium';
-      localStorage.setItem(key, JSON.stringify(draft));
+      safeStorageSet(key, JSON.stringify(draft));
     }
   }, [
     realAgeYears,
@@ -1378,7 +1493,7 @@ export default function App() {
       const now = Date.now();
       let lockoutState = { failures: 0, lockedUntil: 0 };
       try {
-        const rawLock = localStorage.getItem(AUTH_LOCKOUT_KEY);
+        const rawLock = safeStorageGet(AUTH_LOCKOUT_KEY);
         if (rawLock) lockoutState = JSON.parse(rawLock);
       } catch {}
 
@@ -1400,15 +1515,15 @@ export default function App() {
       }
 
       if (isValid) {
-        localStorage.removeItem(AUTH_LOCKOUT_KEY);
-        localStorage.removeItem('boneAgeAuth');
+        safeStorageRemove(AUTH_LOCKOUT_KEY);
+        safeStorageRemove('boneAgeAuth');
         const token = await createClientSessionToken(loginTab, EXPECTED_RULE_DIGESTS[loginTab]);
-        localStorage.setItem(AUTH_TOKEN_KEY, token);
+        safeStorageSet(AUTH_TOKEN_KEY, token);
         window.location.reload();
       } else {
         const nextFailures = (lockoutState.failures || 0) + 1;
         const lockedUntil = nextFailures >= 5 ? Date.now() + 10 * 60 * 1000 : 0;
-        localStorage.setItem(
+        safeStorageSet(
           AUTH_LOCKOUT_KEY,
           JSON.stringify({ failures: nextFailures >= 5 ? 0 : nextFailures, lockedUntil })
         );
@@ -2130,7 +2245,7 @@ export default function App() {
               alignment: AlignmentType.JUSTIFIED,
               children: [
                 new TextRun({ text: "- Kết quả phân tích độc lập của ", size: 21, font: wordFont }),
-                new TextRun({ text: "TxgAI® zCore", size: 21, font: wordFont, bold: true }),
+                new TextRun({ text: "TxgIQ DualVision zCore", size: 21, font: wordFont, bold: true }),
                 new TextRun({ text: " (ConvNeXtV2) (", size: 21, font: wordFont }),
                 new TextRun({ text: "tham khảo", size: 21, font: wordFont, italics: true }),
                 new TextRun({ text: `): ${parsedTxgAi.bodyText}`, size: 21, font: wordFont })
@@ -2701,7 +2816,7 @@ export default function App() {
             .pdf-brand-mark {
               margin-left: auto;
               display: inline-flex;
-              align-items: flex-end;
+              align-items: flex-start;
               gap: 16px;
               text-align: left;
               user-select: none;
@@ -2857,7 +2972,7 @@ export default function App() {
               ` : ''}
 
               ${parsedTxgAi ? `
-              <div class="mb-1">- Kết quả phân tích độc lập của <strong>TxgAI® zCore</strong> (ConvNeXtV2) (<em>tham khảo</em>): ${escapeHtml(parsedTxgAi.bodyText)}</div>
+              <div class="mb-1">- Kết quả phân tích độc lập của <strong>TxgIQ DualVision zCore</strong> (ConvNeXtV2) (<em>tham khảo</em>): ${escapeHtml(parsedTxgAi.bodyText)}</div>
               ` : ''}
 
               ${(() => {
@@ -2899,8 +3014,7 @@ export default function App() {
                     </div>
                     ${parsedTxgAi ? `
                       <div class="pdf-brand-grid">
-                        <span class="pdf-brand-ai-main">Txg<span class="pdf-brand-ai-accent">AI<sup style="font-size: 0.36em; font-weight: 600; vertical-align: super; margin-left: 1px;">®</sup></span></span>
-                        <span class="pdf-brand-ai-sub">by <span style="color: #0172E3; font-weight: 800; font-style: italic;">z</span><span style="color: #27272a; font-weight: 700;">Core</span></span>
+                        <span class="pdf-brand-ai-main">Txg<span class="pdf-brand-ai-accent">IQ</span></span>
                       </div>
                     ` : ''}
                   </div>
@@ -3029,10 +3143,12 @@ export default function App() {
               subEl.style.fontSize = `${finalSubSize.toFixed(2)}px`;
             }
 
-            if (aiMainEl && aiSubEl) {
+            if (aiMainEl) {
               aiMainEl.style.fontSize = `${mainFontSize}px`;
-              aiSubEl.style.marginTop = subMarginTop;
-              aiSubEl.style.fontSize = `${finalSubSize.toFixed(2)}px`;
+              if (aiSubEl) {
+                aiSubEl.style.marginTop = subMarginTop;
+                aiSubEl.style.fontSize = `${finalSubSize.toFixed(2)}px`;
+              }
             }
           };
 
@@ -3110,8 +3226,8 @@ export default function App() {
   };
 
   const handleLogout = () => {
-    localStorage.removeItem(AUTH_TOKEN_KEY);
-    localStorage.removeItem('boneAgeAuth');
+    safeStorageRemove(AUTH_TOKEN_KEY);
+    safeStorageRemove('boneAgeAuth');
     Object.values(protectedUrls).forEach((u) => {
       if (typeof u === 'string') URL.revokeObjectURL(u);
     });
@@ -3192,12 +3308,18 @@ export default function App() {
     return () => window.removeEventListener('resize', checkViewport);
   }, []);
 
+  useEffect(() => {
+    setDbacNumPages(null);
+  }, [gender]);
+
   function onDocumentLoadSuccess({ numPages }: { numPages: number }) {
     setNumPages(numPages);
+    setPageNumber((prev) => Math.max(1, Math.min(prev, numPages)));
   }
 
   function onDbacDocumentLoadSuccess({ numPages }: { numPages: number }) {
     setDbacNumPages(numPages);
+    setDbacPageNumber((prev) => Math.max(1, Math.min(prev, numPages)));
   }
 
   // Total real age in months
@@ -3606,7 +3728,7 @@ export default function App() {
 
         {parsedTxgAi && (
           <p className="whitespace-pre-wrap mt-2 text-justify">
-            - Kết quả phân tích độc lập của <strong className="font-bold">TxgAI® zCore</strong> (ConvNeXtV2) (<em className="italic">tham khảo</em>): {parsedTxgAi.bodyText}
+            - Kết quả phân tích độc lập của <strong className="font-bold">TxgIQ DualVision zCore</strong> (ConvNeXtV2) (<em className="italic">tham khảo</em>): {parsedTxgAi.bodyText}
           </p>
         )}
 
@@ -3713,7 +3835,7 @@ export default function App() {
 
   const copyToClipboard = () => {
     handleSavePatient();
-    navigator.clipboard.writeText(isExpertMode ? getExpertConclusion() : getConclusion());
+    void copyTextSafely(isExpertMode ? getExpertConclusion() : getConclusion());
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -4034,7 +4156,7 @@ export default function App() {
         >
           <div
             className={`max-w-7xl mx-auto px-2 sm:px-4 py-1.5 gap-1.5 sm:gap-2 text-[11px] sm:text-xs ${
-              isExpertMode ? 'grid grid-cols-3 sm:flex sm:items-center' : 'grid grid-cols-2 sm:flex sm:items-center'
+              isExpertMode ? 'grid grid-cols-3 sm:flex sm:flex-wrap sm:items-center' : 'grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center'
             }`}
           >
             <button
@@ -4092,16 +4214,22 @@ export default function App() {
                   type="button"
                   onClick={() => scrollToSection('section-txgai')}
                   className={`w-full sm:w-auto sm:shrink-0 inline-flex items-center justify-center sm:justify-start gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-md border transition-colors min-w-0 ${
-                    parsedTxgAi?.baText
+                    txgAiConflict
+                      ? 'bg-rose-950/70 hover:bg-rose-950 border-rose-700/80 text-rose-200'
+                      : parsedTxgAi?.baText
                       ? 'bg-sky-950/60 hover:bg-sky-950 border-sky-800/70 text-sky-200'
                       : 'bg-slate-800/70 hover:bg-slate-700 border-slate-700/70 text-slate-300'
                   }`}
                 >
                   <span className="hidden sm:inline text-[10px] font-bold opacity-75">04</span>
-                  <span className="sm:hidden shrink-0">AI:</span>
-                  <span className="hidden sm:inline shrink-0">TxgAI®:</span>
+                  <span className="sm:hidden shrink-0">IQ:</span>
+                  <span className="hidden sm:inline shrink-0">TxgIQ DualVision:</span>
                   <span className="font-semibold tabular-nums truncate">
-                    {parsedTxgAi?.baText ? parsedTxgAi.baText.replace(/\s*tuổi\s*/i, 't ').replace(/\s*tháng/i, 'th') : '--'}
+                    {txgAiConflict
+                      ? 'Xung đột'
+                      : parsedTxgAi?.baText
+                      ? parsedTxgAi.baText.replace(/\s*tuổi\s*/i, 't ').replace(/\s*tháng/i, 'th')
+                      : '--'}
                   </span>
                 </button>
 
@@ -4448,6 +4576,8 @@ export default function App() {
             <Document
               file={protectedUrls['gp-atlas'] || null}
               onLoadSuccess={onDocumentLoadSuccess}
+              onLoadError={() => {}}
+              onSourceError={() => {}}
               loading={
                 <div className="flex flex-col items-center gap-2 text-zinc-400">
                   <div className="w-8 h-8 border-4 border-emerald-500 border-t-transparent rounded-full animate-spin" />
@@ -4749,6 +4879,8 @@ export default function App() {
               <Document
                 file={gender === 'boy' ? (protectedUrls['dbac-male'] || null) : (protectedUrls['dbac-female'] || null)}
                   onLoadSuccess={onDbacDocumentLoadSuccess}
+                  onLoadError={() => {}}
+                  onSourceError={() => {}}
                   loading={
                     <div className="flex flex-col items-center gap-2 text-zinc-400">
                       <div className="w-8 h-8 border-4 border-indigo-500 border-t-transparent rounded-full animate-spin" />
@@ -5419,14 +5551,14 @@ export default function App() {
           </section>
         )}
 
-        {/* Đối chiếu TxgAI® by zCore (Level 3) */}
+        {/* Đối chiếu TxgIQ DualVision by zCore (Level 3) */}
         {isExpertMode && (
           <section id="section-txgai" className="space-y-4 scroll-mt-32">
             <div className="flex items-center justify-between flex-wrap gap-3">
               <h2 className="text-base sm:text-lg font-semibold text-slate-100 flex items-center gap-2 flex-wrap">
                 <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-teal-950/90 border border-teal-800/70 text-teal-300 text-xs font-bold tabular-nums shrink-0">04</span>
                 <span className="inline-flex items-baseline gap-1.5">
-                  <span>Đối chiếu TxgAI® by</span>
+                  <span>Đối chiếu TxgIQ DualVision by</span>
                   <ZCoreWordmark dark className="text-base sm:text-lg" />
                 </span>
               </h2>
@@ -5463,14 +5595,40 @@ export default function App() {
                   <div className="bg-slate-800/90 p-3.5 sm:p-4 rounded-xl border border-slate-700/80 space-y-3">
                     <textarea
                       rows={2}
-                      aria-label="Nhập kết quả đối chiếu TxgAI"
+                      aria-label="Nhập kết quả đối chiếu TxgIQ DualVision"
                       value={txgAiRawText}
                       onChange={e => setTxgAiRawText(e.target.value)}
-                      className="w-full max-w-xl bg-slate-900 border border-slate-700 text-slate-100 rounded-lg px-3 py-2 text-xs sm:text-sm leading-snug focus:outline-none focus:border-teal-500 transition-colors resize-y font-mono"
+                      className={`w-full max-w-xl bg-slate-900 border text-slate-100 rounded-lg px-3 py-2 text-xs sm:text-sm leading-snug focus:outline-none transition-colors resize-y font-mono ${
+                        txgAiConflict
+                          ? 'border-rose-600 focus:border-rose-500'
+                          : 'border-slate-700 focus:border-teal-500'
+                      }`}
                     />
 
                     {txgAiRawText.trim() !== '' && (
-                      parsedTxgAi ? (
+                      txgAiConflict ? (
+                        <div className="p-3.5 rounded-lg bg-rose-950/45 border border-rose-700/80 space-y-2 text-xs text-rose-100">
+                          <div className="flex items-center gap-2 font-semibold text-rose-300">
+                            <AlertTriangle size={15} className="shrink-0 text-rose-400" />
+                            <span>Đã chặn đồng bộ — Xung đột thông tin bệnh nhân</span>
+                          </div>
+                          <ul className="space-y-1 pl-5 list-disc text-rose-200/95">
+                            {txgAiConflict.genderMismatch && (
+                              <li>
+                                Khác giới tính: Hồ sơ hiện tại là <strong className="text-white">{txgAiConflict.currentGenderLabel}</strong>, dữ liệu IQ ghi <strong className="text-rose-200">{txgAiConflict.aiGenderLabel}</strong>.
+                              </li>
+                            )}
+                            {txgAiConflict.ageMismatch && (
+                              <li>
+                                Khác tuổi thực: Hồ sơ hiện tại là <strong className="text-white">{txgAiConflict.currentCaText}</strong>, dữ liệu IQ ghi <strong className="text-rose-200">{txgAiConflict.aiCaText}</strong>.
+                              </li>
+                            )}
+                          </ul>
+                          <p className="text-[11px] text-rose-300/80">
+                            Dữ liệu IQ này đã bị chặn và không được đồng bộ vào kết luận, xem trước hoặc xuất báo cáo.
+                          </p>
+                        </div>
+                      ) : parsedTxgAi ? (
                         <div className="p-3.5 rounded-lg bg-slate-900/90 border border-slate-700/80 space-y-2.5">
                           <div className="flex flex-wrap items-center gap-2 text-[11px]">
                             <span className="font-semibold text-teal-400">Dữ liệu đã lọc tự động:</span>
@@ -5550,7 +5708,7 @@ export default function App() {
                         </div>
                       ) : (
                         <p className="text-xs text-amber-400">
-                          Chưa nhận diện được trường dữ liệu hợp lệ từ nội dung đã dán. Vui lòng kiểm tra lại định dạng mẫu TxgAI®.
+                          Chưa nhận diện được trường dữ liệu hợp lệ từ nội dung đã dán. Vui lòng kiểm tra lại định dạng mẫu TxgIQ DualVision.
                         </p>
                       )
                     )}
@@ -5978,13 +6136,13 @@ export default function App() {
                     const bxFormatted = bxMonths === 12 ? `${bxYears + 1} tuổi 0 tháng` : `${bxYears} tuổi ${bxMonths} tháng`;
                     summaryParts.push(`${dbacBoneAgeYears} tuổi ${dbacBoneAgeMonths || 0} tháng (Gaskin et al)`);
                     if (parsedTxgAi?.baText) {
-                      summaryParts.push(`${parsedTxgAi.baText} (TxgAI® - tham khảo)`);
+                      summaryParts.push(`${parsedTxgAi.baText} (TxgIQ DualVision - tham khảo)`);
                     }
                     summaryParts.push(`${bxFormatted} (BX-China05, Zhang et al)`);
                   } else {
                     summaryParts.push('-');
                     if (parsedTxgAi?.baText) {
-                      summaryParts.push(`${parsedTxgAi.baText} (TxgAI® - tham khảo)`);
+                      summaryParts.push(`${parsedTxgAi.baText} (TxgIQ DualVision - tham khảo)`);
                     }
                   }
                   const boneAgeSummary = `Áp dụng phương pháp GP với 2 atlas, bác sĩ lâm sàng ghi nhận tuổi xương ước tính: ${summaryParts.join('; ')}.`;
@@ -5997,7 +6155,7 @@ export default function App() {
                         <button 
                           type="button"
                           onClick={() => {
-                            navigator.clipboard.writeText(shortText);
+                            void copyTextSafely(shortText);
                             setShortCopied(true);
                             window.setTimeout(() => setShortCopied(false), 1800);
                             showToast('Đã sao chép kết luận rút gọn', 'success');
@@ -6331,13 +6489,13 @@ export default function App() {
                         const bxFormatted = bxMonths === 12 ? `${bxYears + 1} tuổi 0 tháng` : `${bxYears} tuổi ${bxMonths} tháng`;
                         summaryParts.push(`${dbacBoneAgeYears} tuổi ${dbacBoneAgeMonths || 0} tháng (Gaskin et al)`);
                         if (parsedTxgAi?.baText) {
-                          summaryParts.push(`${parsedTxgAi.baText} (TxgAI® - tham khảo)`);
+                          summaryParts.push(`${parsedTxgAi.baText} (TxgIQ DualVision - tham khảo)`);
                         }
                         summaryParts.push(`${bxFormatted} (BX-China05, Zhang et al)`);
                       } else {
                         summaryParts.push('-');
                         if (parsedTxgAi?.baText) {
-                          summaryParts.push(`${parsedTxgAi.baText} (TxgAI® - tham khảo)`);
+                          summaryParts.push(`${parsedTxgAi.baText} (TxgIQ DualVision - tham khảo)`);
                         }
                       }
                       const boneAgeSummary = `Áp dụng phương pháp GP với 2 atlas, bác sĩ lâm sàng ghi nhận tuổi xương ước tính: ${summaryParts.join('; ')}.`;
@@ -6540,7 +6698,7 @@ export default function App() {
             <path d="M 82 112 L 74 120 L 58 120" />
           </g>
 
-          {/* Wave Stage 1: Inner segments near AI icon (opacity-only GPU layer) */}
+          {/* Wave Stage 1: Inner segments near IQ icon (opacity-only GPU layer) */}
           <g fill="none" strokeLinecap="round" strokeLinejoin="round" className="ai-circuit-wave [animation-delay:0s]">
             <g stroke="#2dd4bf" strokeWidth="4" opacity="0.22">
               <path d="M 74 74 L 54 54" />
@@ -6619,16 +6777,16 @@ export default function App() {
           className="pointer-events-none absolute inset-0 rounded-full border border-teal-400/70 ai-core-ring-anim"
         />
 
-        {/* Core AI floating button */}
+        {/* Core IQ floating button */}
         <a
           href="https://txgcalc.vercel.app"
           target="_blank"
           rel="noopener noreferrer"
-          title="Mở TxgAI® (txgcalc.vercel.app)"
-          aria-label="Mở TxgAI tại txgcalc.vercel.app"
+          title="Mở TxgIQ DualVision (txgcalc.vercel.app)"
+          aria-label="Mở TxgIQ DualVision tại txgcalc.vercel.app"
           className="relative z-10 w-full h-full rounded-full bg-teal-700 hover:bg-teal-600 text-white font-extrabold text-sm sm:text-base tracking-tight shadow-[0_0_16px_rgba(20,184,166,0.4)] hover:shadow-[0_0_22px_rgba(45,212,191,0.65)] border border-teal-400/60 flex items-center justify-center transition-transform duration-200 hover:scale-105 active:scale-95"
         >
-          AI
+          IQ
         </a>
       </div>
       {/* Global Non-Blocking Toast Notification */}
