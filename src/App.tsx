@@ -409,7 +409,7 @@ const ENCODED_ASSET_PATHS: Record<string, string> = {
   'sauve-method': 'L1NhdXZlZ3JhaW4gMDEuanBn',
   'sauve-boy': 'L1NhdXZlIEJveSBSZXN1bHQucG5n',
   'sauve-girl': 'L1NhdXZlIEdpcmwgUmVzdWx0LnBuZw==',
-  'sig-expert': 'L2Fzc2V0cy9haXN0dWRpby9JTUdfODAzN181YzRlZjU4ZC5qcGVn',
+  'sig-expert': 'L2Fzc2V0cy9haXN0dWRpby9zaWduYXR1cmVfMjA3ZjVhNmUucG5n',
 };
 
 const sha256Hex = async (input: string): Promise<string> => {
@@ -1633,60 +1633,24 @@ export default function App() {
       try {
         const imageObj = srcCtx.getImageData(0, 0, w, h);
         const imgData = imageObj.data;
-        const lumMap = new Float32Array(w * h);
-
-        for (let i = 0, p = 0; i < imgData.length; i += 4, p++) {
-          lumMap[p] = 0.299 * imgData[i] + 0.587 * imgData[i + 1] + 0.114 * imgData[i + 2];
-        }
 
         let minX = w, minY = h, maxX = 0, maxY = 0;
         let found = false;
-        const whiteThreshold = 212;
-        const blackPoint = 175;
+        const whiteThreshold = 242;
 
         for (let y = 0; y < h; y++) {
           for (let x = 0; x < w; x++) {
-            const p = y * w + x;
-            const idx = p * 4;
-            // Use local 3x3 minimum luminance slightly weighted to reinforce thin ink strokes when scaled down
-            let minNeighborLum = lumMap[p];
-            if (x > 0 && x < w - 1 && y > 0 && y < h - 1) {
-              const n1 = lumMap[p - 1];
-              const n2 = lumMap[p + 1];
-              const n3 = lumMap[p - w];
-              const n4 = lumMap[p + w];
-              const localMin = Math.min(minNeighborLum, n1, n2, n3, n4);
-              minNeighborLum = minNeighborLum * 0.65 + localMin * 0.35;
-            }
-
-            if (minNeighborLum < whiteThreshold) {
+            const idx = (y * w + x) * 4;
+            const lum = 0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2];
+            if (lum < whiteThreshold) {
               if (x < minX) minX = x;
               if (x > maxX) maxX = x;
               if (y < minY) minY = y;
               if (y > maxY) maxY = y;
               found = true;
-
-              // Maximize contrast: push core ink strokes to pure black (0) with crisp anti-aliased edge ramp
-              let outVal = 0;
-              if (minNeighborLum > blackPoint) {
-                const norm = (minNeighborLum - blackPoint) / (whiteThreshold - blackPoint);
-                outVal = Math.round(Math.pow(norm, 2.2) * 255);
-              }
-              imgData[idx] = outVal;
-              imgData[idx + 1] = outVal;
-              imgData[idx + 2] = outVal;
-              imgData[idx + 3] = 255;
-            } else {
-              // Pure white background
-              imgData[idx] = 255;
-              imgData[idx + 1] = 255;
-              imgData[idx + 2] = 255;
-              imgData[idx + 3] = 255;
             }
           }
         }
-
-        srcCtx.putImageData(imageObj, 0, 0);
 
         if (found && maxX > minX && maxY > minY) {
           const pad = 6;
@@ -1959,12 +1923,19 @@ export default function App() {
             for (let i = 0; i < len; i++) {
               bytes[i] = binaryStr.charCodeAt(i);
             }
-            const targetH = 52;
+            const maxH = 44;
+            const maxW = 165;
             const ratio = canvas.width / canvas.height;
+            let finalW = Math.round(maxH * ratio);
+            let finalH = maxH;
+            if (finalW > maxW) {
+              finalW = maxW;
+              finalH = Math.round(maxW / ratio);
+            }
             resolve({
               bytes,
-              width: Math.round(targetH * ratio),
-              height: targetH
+              width: finalW,
+              height: finalH
             });
           };
           img.onerror = reject;
@@ -3000,7 +2971,7 @@ export default function App() {
                   ${isSigned && sigDataUrl ? `
                     <div class="sig-block" style="text-align: left;">
                       <div style="display: inline-flex; flex-direction: column; align-items: center; text-align: center;">
-                        <img src="${sigDataUrl}" alt="Chữ kí bác sĩ" class="sig-img" style="display: block; height: 14mm; width: auto; object-fit: contain; margin-bottom: 0.4mm;" />
+                        <img src="${sigDataUrl}" alt="Chữ kí bác sĩ" class="sig-img" style="display: block; max-height: 11.5mm; max-width: 48mm; height: auto; width: auto; object-fit: contain; margin-bottom: 0.8mm;" />
                         <div style="font-size: 7.4pt; line-height: 1.15; font-weight: 700; color: #222;">${sigVerify.line1}</div>
                         <div style="font-size: 7pt; line-height: 1.15; font-style: italic; color: #444;">${sigVerify.line2}</div>
                         <div style="font-size: 7pt; line-height: 1.15; font-style: italic; color: #444;">${sigVerify.line3}</div>
@@ -3779,7 +3750,7 @@ export default function App() {
                   <img
                     src={trimmedSigUrl}
                     alt="Chữ kí bác sĩ"
-                    className="block h-14 sm:h-16 w-auto object-contain mix-blend-multiply select-none pointer-events-none"
+                    className="block max-h-11 sm:max-h-12 max-w-[190px] w-auto h-auto object-contain mix-blend-multiply select-none pointer-events-none mb-0.5"
                   />
                 )}
                 <span className="mt-0.5 text-[10px] sm:text-[11px] leading-tight font-semibold text-zinc-800">
