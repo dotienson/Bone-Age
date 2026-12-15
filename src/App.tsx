@@ -9,6 +9,8 @@ import { Document, Page, pdfjs } from 'react-pdf';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine, ReferenceDot, AreaChart, Area, ReferenceArea } from 'recharts';
 import Cropper from 'react-easy-crop';
 import { getCroppedImg } from './utils/cropImage';
+import { loadProcessedCalligraphyAssets, ProcessedCalligraphyAssets } from './utils/calligraphyAssets';
+import { CalligraphySplash } from './components/CalligraphySplash';
 import 'react-pdf/dist/Page/AnnotationLayer.css';
 import 'react-pdf/dist/Page/TextLayer.css';
 import { ATLAS_DATA, AtlasEntry } from './data';
@@ -409,7 +411,8 @@ const ENCODED_ASSET_PATHS: Record<string, string> = {
   'sauve-method': 'L1NhdXZlZ3JhaW4gMDEuanBn',
   'sauve-boy': 'L1NhdXZlIEJveSBSZXN1bHQucG5n',
   'sauve-girl': 'L1NhdXZlIEdpcmwgUmVzdWx0LnBuZw==',
-  'sig-expert': 'L2Fzc2V0cy9haXN0dWRpby9zaWduYXR1cmVfMjA3ZjVhNmUucG5n',
+  'sig-expert': 'L2Fzc2V0cy9haXN0dWRpby9JTUdfOTE5Nl85ZDNkMWQ4Yi5qcGVn',
+  'sig-seal': 'L2Fzc2V0cy9haXN0dWRpby9JTUdfOTE5NV9hZGExZmM0ZC5wbmc=',
 };
 
 const sha256Hex = async (input: string): Promise<string> => {
@@ -1519,6 +1522,9 @@ export default function App() {
         safeStorageRemove('boneAgeAuth');
         const token = await createClientSessionToken(loginTab, EXPECTED_RULE_DIGESTS[loginTab]);
         safeStorageSet(AUTH_TOKEN_KEY, token);
+        try {
+          window.sessionStorage.setItem('txg_skip_next_splash', '1');
+        } catch {}
         window.location.reload();
       } else {
         const nextFailures = (lockoutState.failures || 0) + 1;
@@ -1616,95 +1622,35 @@ export default function App() {
 
     const clinicalReferenceNote = 'Kết quả tham khảo cho đánh giá về nội tiết nhi, không thay thế kết quả chính thức của bác sĩ chẩn đoán hình ảnh';
 
-    const [trimmedSigUrl, setTrimmedSigUrl] = useState<string>('');
-
-    const getCroppedSignatureCanvas = (img: HTMLImageElement): HTMLCanvasElement => {
-      const w = img.naturalWidth || 600;
-      const h = img.naturalHeight || 220;
-      const srcCanvas = document.createElement('canvas');
-      srcCanvas.width = w;
-      srcCanvas.height = h;
-      const srcCtx = srcCanvas.getContext('2d');
-      if (!srcCtx) return srcCanvas;
-      srcCtx.fillStyle = '#ffffff';
-      srcCtx.fillRect(0, 0, w, h);
-      srcCtx.drawImage(img, 0, 0);
-
+    const [showSplash, setShowSplash] = useState<boolean>(() => {
       try {
-        const imageObj = srcCtx.getImageData(0, 0, w, h);
-        const imgData = imageObj.data;
-
-        let minX = w, minY = h, maxX = 0, maxY = 0;
-        let found = false;
-        const whiteThreshold = 242;
-
-        for (let y = 0; y < h; y++) {
-          for (let x = 0; x < w; x++) {
-            const idx = (y * w + x) * 4;
-            const lum = 0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2];
-            if (lum < whiteThreshold) {
-              if (x < minX) minX = x;
-              if (x > maxX) maxX = x;
-              if (y < minY) minY = y;
-              if (y > maxY) maxY = y;
-              found = true;
-            }
-          }
-        }
-
-        if (found && maxX > minX && maxY > minY) {
-          const pad = 6;
-          const cx = Math.max(0, minX - pad);
-          const cy = Math.max(0, minY - pad);
-          const cw = Math.min(w - cx, maxX - minX + 1 + pad * 2);
-          const ch = Math.min(h - cy, maxY - minY + 1 + pad * 2);
-          const outCanvas = document.createElement('canvas');
-          outCanvas.width = cw;
-          outCanvas.height = ch;
-          const outCtx = outCanvas.getContext('2d');
-          if (outCtx) {
-            outCtx.fillStyle = '#ffffff';
-            outCtx.fillRect(0, 0, cw, ch);
-            outCtx.drawImage(srcCanvas, cx, cy, cw, ch, 0, 0, cw, ch);
-            return outCanvas;
-          }
+        if (window.sessionStorage.getItem('txg_skip_next_splash') === '1') {
+          window.sessionStorage.removeItem('txg_skip_next_splash');
+          return false;
         }
       } catch {}
-      return srcCanvas;
-    };
+      return true;
+    });
+    const [calligraphyAssets, setCalligraphyAssets] = useState<ProcessedCalligraphyAssets | null>(null);
 
     useEffect(() => {
-      if (!isAuthenticated || !isExpertMode) return;
       let cancelled = false;
-      let tempObjUrl: string | null = null;
       const encodedSigPath = ENCODED_ASSET_PATHS['sig-expert'];
-      if (!encodedSigPath) return;
+      const encodedSealPath = ENCODED_ASSET_PATHS['sig-seal'];
+      if (!encodedSigPath || !encodedSealPath) return;
 
-      fetch(atob(encodedSigPath))
-        .then((res) => (res.ok ? res.blob() : null))
-        .then((blob) => {
-          if (!blob || cancelled) return;
-          tempObjUrl = URL.createObjectURL(blob);
-          const img = new Image();
-          img.onload = () => {
-            if (!cancelled) {
-              const cropped = getCroppedSignatureCanvas(img);
-              setTrimmedSigUrl(cropped.toDataURL('image/png'));
-            }
-            if (tempObjUrl) {
-              URL.revokeObjectURL(tempObjUrl);
-              tempObjUrl = null;
-            }
-          };
-          img.src = tempObjUrl;
+      loadProcessedCalligraphyAssets(atob(encodedSigPath), atob(encodedSealPath))
+        .then((processed) => {
+          if (!cancelled && processed) {
+            setCalligraphyAssets(processed);
+          }
         })
         .catch(() => {});
 
       return () => {
         cancelled = true;
-        if (tempObjUrl) URL.revokeObjectURL(tempObjUrl);
       };
-    }, [isAuthenticated, isExpertMode]);
+    }, []);
 
     const MORPHOLOGY_CHECKLIST_ITEMS = [
       'Loãng xương lan toả',
@@ -1910,40 +1856,33 @@ export default function App() {
     let sigHeight = 52;
     if (isSigned) {
       try {
-        const sigData = await new Promise<{ bytes: Uint8Array; width: number; height: number }>((resolve, reject) => {
-          const img = new Image();
-          img.crossOrigin = "anonymous";
-          img.onload = () => {
-            const canvas = getCroppedSignatureCanvas(img);
-            const dataUrl = canvas.toDataURL('image/png');
-            const base64Data = dataUrl.replace(/^data:image\/png;base64,/, '');
-            const binaryStr = window.atob(base64Data);
-            const len = binaryStr.length;
-            const bytes = new Uint8Array(len);
-            for (let i = 0; i < len; i++) {
-              bytes[i] = binaryStr.charCodeAt(i);
-            }
-            const maxH = 44;
-            const maxW = 165;
-            const ratio = canvas.width / canvas.height;
-            let finalW = Math.round(maxH * ratio);
-            let finalH = maxH;
-            if (finalW > maxW) {
-              finalW = maxW;
-              finalH = Math.round(maxW / ratio);
-            }
-            resolve({
-              bytes,
-              width: finalW,
-              height: finalH
-            });
-          };
-          img.onerror = reject;
-          img.src = trimmedSigUrl;
-        });
-        sigPngBuffer = sigData.bytes;
-        sigWidth = sigData.width;
-        sigHeight = sigData.height;
+        const processed =
+          calligraphyAssets ||
+          (await loadProcessedCalligraphyAssets(
+            atob(ENCODED_ASSET_PATHS['sig-expert']),
+            atob(ENCODED_ASSET_PATHS['sig-seal'])
+          ));
+        if (processed) {
+          const base64Data = processed.compositeWhiteUrl.replace(/^data:image\/png;base64,/, '');
+          const binaryStr = window.atob(base64Data);
+          const len = binaryStr.length;
+          const bytes = new Uint8Array(len);
+          for (let i = 0; i < len; i++) {
+            bytes[i] = binaryStr.charCodeAt(i);
+          }
+          const maxH = 44;
+          const maxW = 180;
+          const ratio = processed.compositeWidth / Math.max(1, processed.compositeHeight);
+          let finalW = Math.round(maxH * ratio);
+          let finalH = maxH;
+          if (finalW > maxW) {
+            finalW = maxW;
+            finalH = Math.round(maxW / ratio);
+          }
+          sigPngBuffer = bytes;
+          sigWidth = finalW;
+          sigHeight = finalH;
+        }
       } catch (err) {
         console.error("Failed to load signature for docx:", err);
       }
@@ -2474,21 +2413,20 @@ export default function App() {
         }
       }
 
-      // Pre-render cropped signature image onto white background data URL for reliable html2canvas capture
+      // Pre-render background-removed calligraphy signature + small red seal onto white background data URL for reliable html2canvas capture
       const sigVerify = getSignatureVerificationLines();
       let sigDataUrl = '';
       if (isSigned) {
         try {
-          sigDataUrl = await new Promise<string>((resolve, reject) => {
-            const img = new Image();
-            img.crossOrigin = 'anonymous';
-            img.onload = () => {
-              const canvas = getCroppedSignatureCanvas(img);
-              resolve(canvas.toDataURL('image/png'));
-            };
-            img.onerror = reject;
-            img.src = trimmedSigUrl;
-          });
+          const processed =
+            calligraphyAssets ||
+            (await loadProcessedCalligraphyAssets(
+              atob(ENCODED_ASSET_PATHS['sig-expert']),
+              atob(ENCODED_ASSET_PATHS['sig-seal'])
+            ));
+          if (processed) {
+            sigDataUrl = processed.compositeWhiteUrl;
+          }
         } catch (e) {
           console.error('Failed to load signature for PDF:', e);
         }
@@ -2971,7 +2909,7 @@ export default function App() {
                   ${isSigned && sigDataUrl ? `
                     <div class="sig-block" style="text-align: left;">
                       <div style="display: inline-flex; flex-direction: column; align-items: center; text-align: center;">
-                        <img src="${sigDataUrl}" alt="Chữ kí bác sĩ" class="sig-img" style="display: block; max-height: 11.5mm; max-width: 48mm; height: auto; width: auto; object-fit: contain; margin-bottom: 0.8mm;" />
+                        <img src="${sigDataUrl}" alt="Chữ kí bác sĩ" class="sig-img" style="display: block; max-height: 12mm; max-width: 54mm; height: auto; width: auto; object-fit: contain; margin-bottom: 0.8mm;" />
                         <div style="font-size: 7.4pt; line-height: 1.15; font-weight: 700; color: #222;">${sigVerify.line1}</div>
                         <div style="font-size: 7pt; line-height: 1.15; font-style: italic; color: #444;">${sigVerify.line2}</div>
                         <div style="font-size: 7pt; line-height: 1.15; font-style: italic; color: #444;">${sigVerify.line3}</div>
@@ -3746,11 +3684,12 @@ export default function App() {
           return (
             <div className="pt-1.5 text-left">
               <div className="inline-flex flex-col items-center text-center">
-                {trimmedSigUrl && (
+                {calligraphyAssets?.compositeTransparentUrl && (
                   <img
-                    src={trimmedSigUrl}
-                    alt="Chữ kí bác sĩ"
-                    className="block max-h-11 sm:max-h-12 max-w-[190px] w-auto h-auto object-contain mix-blend-multiply select-none pointer-events-none mb-0.5"
+                    src={calligraphyAssets.compositeTransparentUrl}
+                    alt="Chữ kí bác sĩ kèm ấn triện"
+                    referrerPolicy="no-referrer"
+                    className="block max-h-12 sm:max-h-14 max-w-[220px] w-auto h-auto object-contain select-none pointer-events-none mb-0.5"
                   />
                 )}
                 <span className="mt-0.5 text-[10px] sm:text-[11px] leading-tight font-semibold text-zinc-800">
@@ -3942,95 +3881,95 @@ export default function App() {
     }
   };
 
-  if (isAuthChecking) {
-    return (
-      <div className="min-h-screen bg-slate-950 text-slate-300 font-sans flex items-center justify-center">
-        <div className="flex flex-col items-center gap-3">
-          <div className="w-7 h-7 border-2 border-teal-500 border-t-transparent rounded-full animate-spin" />
-          <span className="text-xs text-slate-400 tracking-wide">Đang xác thực phiên làm việc...</span>
-        </div>
-      </div>
-    );
-  }
-
-  if (!isAuthenticated) {
-    return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 font-sans selection:bg-teal-500/30 flex items-center justify-center p-4">
-        <div className="bg-white p-7 rounded-xl shadow-xl border border-slate-200 max-w-md w-full space-y-6">
-          <div className="text-center flex flex-col items-center">
-            <div ref={syncBrandWordmarkNode} className="inline-flex flex-col items-start text-left">
-              <span data-brand-main className="inline-block text-[34px] sm:text-[40px] font-extrabold tracking-tight text-teal-700 leading-[1.15]">
-                TxgCalc<sup className="text-[0.36em] font-semibold align-super ml-[1px]">®</sup>
-              </span>
-              <span data-brand-sub className="inline-block text-[17px] sm:text-[19.8px] font-normal tracking-tight text-slate-500 leading-tight whitespace-nowrap mt-1">
-                Txg = Tuổi Xương
-              </span>
-            </div>
-          </div>
-          
-          <div className="flex p-1 bg-slate-100 rounded-lg border border-slate-200">
-            <button 
-              type="button"
-              onClick={() => { setLoginTab('premium'); setPasscode(''); setAuthError(''); }}
-              className={`flex-1 py-2 rounded-md text-sm font-medium transition-colors ${loginTab === 'premium' ? 'bg-teal-700 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
-            >
-              Premium
-            </button>
-            <button 
-              type="button"
-              onClick={() => { setLoginTab('expert'); setPasscode(''); setAuthError(''); }}
-              className={`flex-1 py-2 rounded-md text-sm font-medium transition-colors ${loginTab === 'expert' ? 'bg-slate-800 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
-            >
-              Expert
-            </button>
-          </div>
-
-          <form onSubmit={handlePasscodeSubmit} className="space-y-4">
-            <div className="space-y-2">
-              <label className="text-xs font-semibold tracking-wide text-slate-500">Passcode</label>
-              <div className="relative">
-                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                  <Lock size={16} className="text-slate-400" />
-                </div>
-                <input 
-                  type="password" 
-                  value={passcode}
-                  onChange={handlePasscodeChange}
-                  disabled={isVerifyingPasscode}
-                  autoComplete="off"
-                  placeholder="Nhập mã truy cập"
-                  className="w-full bg-slate-50 border border-slate-200 text-slate-900 rounded-lg pl-10 pr-4 py-2.5 focus:outline-none focus:border-teal-600 transition-colors tracking-widest disabled:opacity-60"
-                />
-              </div>
-              {authError && (
-                <p className="text-xs font-medium text-rose-600 pt-1">{authError}</p>
-              )}
-            </div>
-            <button
-              type="submit"
-              disabled={isVerifyingPasscode || !passcode.trim()}
-              className={`w-full py-2.5 rounded-lg text-sm font-semibold text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
-                loginTab === 'expert'
-                  ? 'bg-slate-800 hover:bg-slate-700'
-                  : 'bg-teal-700 hover:bg-teal-600'
-              }`}
-            >
-              {isVerifyingPasscode ? 'Đang kiểm tra...' : 'Đăng nhập'}
-            </button>
-          </form>
-
-          <div className="pt-4 border-t border-slate-100 text-center">
-            <p className="text-sm text-slate-500">
-              Liên hệ <span className="font-semibold text-teal-700">BS. Sơn</span> để có đăng ký truy cập.
-            </p>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div className="min-h-screen bg-slate-900 text-slate-100 font-sans selection:bg-teal-500/30">
+    <>
+      {showSplash && (
+        <CalligraphySplash
+          assets={calligraphyAssets}
+          onComplete={() => setShowSplash(false)}
+        />
+      )}
+      {isAuthChecking ? (
+        <div className="min-h-screen bg-slate-950 text-slate-300 font-sans flex items-center justify-center">
+          <div className="flex flex-col items-center gap-3">
+            <div className="w-7 h-7 border-2 border-teal-500 border-t-transparent rounded-full animate-spin" />
+            <span className="text-xs text-slate-400 tracking-wide">Đang xác thực phiên làm việc...</span>
+          </div>
+        </div>
+      ) : !isAuthenticated ? (
+        <div className="min-h-screen bg-slate-950 text-slate-100 font-sans selection:bg-teal-500/30 flex items-center justify-center p-4">
+          <div className="bg-white p-7 rounded-xl shadow-xl border border-slate-200 max-w-md w-full space-y-6">
+            <div className="text-center flex flex-col items-center">
+              <div ref={syncBrandWordmarkNode} className="inline-flex flex-col items-start text-left">
+                <span data-brand-main className="inline-block text-[34px] sm:text-[40px] font-extrabold tracking-tight text-teal-700 leading-[1.15]">
+                  TxgCalc<sup className="text-[0.36em] font-semibold align-super ml-[1px]">®</sup>
+                </span>
+                <span data-brand-sub className="inline-block text-[17px] sm:text-[19.8px] font-normal tracking-tight text-slate-500 leading-tight whitespace-nowrap mt-1">
+                  Txg = Tuổi Xương
+                </span>
+              </div>
+            </div>
+            
+            <div className="flex p-1 bg-slate-100 rounded-lg border border-slate-200">
+              <button 
+                type="button"
+                onClick={() => { setLoginTab('premium'); setPasscode(''); setAuthError(''); }}
+                className={`flex-1 py-2 rounded-md text-sm font-medium transition-colors ${loginTab === 'premium' ? 'bg-teal-700 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
+              >
+                Premium
+              </button>
+              <button 
+                type="button"
+                onClick={() => { setLoginTab('expert'); setPasscode(''); setAuthError(''); }}
+                className={`flex-1 py-2 rounded-md text-sm font-medium transition-colors ${loginTab === 'expert' ? 'bg-slate-800 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
+              >
+                Expert
+              </button>
+            </div>
+
+            <form onSubmit={handlePasscodeSubmit} className="space-y-4">
+              <div className="space-y-2">
+                <label className="text-xs font-semibold tracking-wide text-slate-500">Passcode</label>
+                <div className="relative">
+                  <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                    <Lock size={16} className="text-slate-400" />
+                  </div>
+                  <input 
+                    type="password" 
+                    value={passcode}
+                    onChange={handlePasscodeChange}
+                    disabled={isVerifyingPasscode}
+                    autoComplete="off"
+                    placeholder="Nhập mã truy cập"
+                    className="w-full bg-slate-50 border border-slate-200 text-slate-900 rounded-lg pl-10 pr-4 py-2.5 focus:outline-none focus:border-teal-600 transition-colors tracking-widest disabled:opacity-60"
+                  />
+                </div>
+                {authError && (
+                  <p className="text-xs font-medium text-rose-600 pt-1">{authError}</p>
+                )}
+              </div>
+              <button
+                type="submit"
+                disabled={isVerifyingPasscode || !passcode.trim()}
+                className={`w-full py-2.5 rounded-lg text-sm font-semibold text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                  loginTab === 'expert'
+                    ? 'bg-slate-800 hover:bg-slate-700'
+                    : 'bg-teal-700 hover:bg-teal-600'
+                }`}
+              >
+                {isVerifyingPasscode ? 'Đang kiểm tra...' : 'Đăng nhập'}
+              </button>
+            </form>
+
+            <div className="pt-4 border-t border-slate-100 text-center">
+              <p className="text-sm text-slate-500">
+                Liên hệ <span className="font-semibold text-teal-700">BS. Sơn</span> để có đăng ký truy cập.
+              </p>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="min-h-screen bg-slate-900 text-slate-100 font-sans selection:bg-teal-500/30">
 
       {/* Header */}
       <header className="border-b border-slate-800 bg-slate-950/95 backdrop-blur-sm sticky top-0 z-50">
@@ -6789,5 +6728,7 @@ export default function App() {
         </div>
       </div>
     </div>
+      )}
+    </>
   );
 }
